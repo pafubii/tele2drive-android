@@ -255,10 +255,24 @@ function httpGet(url, opts = {}) {
   });
 }
 
+// Characters that never belong to a word: control characters/whitespace, ASCII punctuation and
+// symbols, Latin-1 punctuation and symbols (× ÷), general punctuation (dashes, quotes, …),
+// arrows/math/symbols, CJK radicals and punctuation, variation selectors, full-width punctuation
+// and surrogates (emoji and other astral characters). Everything else — the letters and digits of
+// any script — is kept as part of a word.
+//
+// Why not the shorter /[^\p{L}\p{N}]+/gu? Unicode property escapes need ICU data, which the V8
+// build inside nodejs-mobile does not have: the literal then fails to COMPILE ("Invalid property
+// name in character class"), which is a SyntaxError for the whole file and stops the engine from
+// loading at all. Keep this file free of \p{…} / \P{…} (test-all.js checks for it).
+const WORD_SEP = /[\u0000-\u002f\u003a-\u0040\u005b-\u0060\u007b-\u00bf\u00d7\u00f7\u2000-\u206f\u2190-\u303f\ud800-\udfff\ufe00-\ufe6f\ufeff\uff00-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+/g;
+
 /** Lower-case words only, for loose comparisons ("Don't Stop" == "dont stop"). */
 function wordsOf(s) {
-  try { return String(s || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim().split(' ').filter(Boolean); }
-  catch { return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().split(' ').filter(Boolean); }
+  let t;
+  try { t = String(s || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, ''); }
+  catch { t = String(s || '').toLowerCase(); } // normalize() unavailable: accents are not stripped
+  return t.replace(WORD_SEP, ' ').trim().split(' ').filter(Boolean);
 }
 
 /** How well a catalogue result matches what was asked for. 0 means "not this song". */

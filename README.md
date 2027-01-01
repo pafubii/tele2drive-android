@@ -182,7 +182,7 @@ keytool -genkeypair -v -keystore tele2drive-release.keystore -alias tele2drive \
 ## Tests
 
 ```powershell
-npm test                      # backend: 30 integration checks, no network, no Telegram account needed
+npm test                      # backend: 31 integration checks, no network, no Telegram account needed
 
 # UI (headless Chrome at phone size, against the same fake backend):
 npm run test:ui:server        # terminal 1: serves the real backend + Web UI on 127.0.0.1:47995
@@ -203,7 +203,10 @@ npm run test:ui               # terminal 2: drives it with Chrome DevTools, 22 c
   network in tests) building its query from tags or from the file name, cache hits and "no cover"
   misses (`204`), `refresh=1`, a failing lookup, non-audio files never being looked up, the vault
   lock closing the endpoint, and `src/covers.js` parsing/matching unit checks
-  (`test/media-fixtures.js` builds the PNG / ID3 / FLAC files in memory).
+  (`test/media-fixtures.js` builds the PNG / ID3 / FLAC files in memory). A static check also scans
+  the phone-side sources (`main.js`, `src/*.js`) for Unicode property escapes (`\p{…}`): the V8 build
+  inside nodejs-mobile has no ICU data and fails to *compile* such a regex, which is a SyntaxError
+  for the whole file (this broke 1.2.0 on real phones, so the check keeps it from coming back).
 - `test/ui-drive.js` uses the installed Chrome/Chromium (set `CHROME_PATH` if it is not in the default
   Windows location) over the DevTools protocol; it stubs `window.T2D` and checks the bridge calls,
   file uploads through the file input, the item sheet, rename, search, transfers, settings, that
@@ -275,7 +278,17 @@ docs/screenshots/                            README images
 
 ## Changes
 
-- **1.2.0** – photo viewer and album covers. *View photo* in the item sheet opens pictures full-screen,
+- **1.2.1** - fixes the app closing right after the "Starting Tele2Drive" screen on 1.2.0. The
+  album-art code split song and artist words with a Unicode property-escape regex
+  (`/[^\p{L}\p{N}]+/gu`), which needs ICU data the V8 build inside nodejs-mobile does not have: on the
+  phone the file failed to compile (`SyntaxError: Invalid property name in character class`) and the
+  engine never started. `wordsOf` in `src/covers.js` now uses an explicit separator character class
+  (and treats `normalize()` as optional), and the backend tests scan the phone-side sources for
+  `\p{…}` so the construct cannot come back. Verified on a real Android phone (Galaxy S23 FE, Android
+  16): the app starts, shows the drive, opens a 7.2 MB 8192×6144 JPEG in the photo viewer and the
+  audio player shows a looked-up album cover while a song streams. Replaces 1.2.0, which was withdrawn.
+  Tests: 31 backend checks, 22 UI checks.
+- **1.2.0** - photo viewer and album covers. *View photo* in the item sheet opens pictures full-screen,
   streamed inline from `/api/stream` (image MIME types, CSP header, Range support, encrypted pictures
   decrypted on the fly); swipe / arrow buttons / keys / on-screen buttons move through the images of
   the folder or search results, pinch and double-tap zoom, drag pans, the back button or X closes, the

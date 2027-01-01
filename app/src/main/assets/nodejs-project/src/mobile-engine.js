@@ -15,7 +15,7 @@ const cifra = require('./cifra');
 const { parseID3, parseFLAC, id3TotalSize, sniffImageMime, parseTrackName, lookupOnline } = require('./covers');
 
 const PART_SIZE = 1900 * 1024 * 1024; // same 1900 MiB part limit as src/webdav.js
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 const COVER_MAX = 8 * 1024 * 1024; // largest cover image accepted (embedded or downloaded)
 const COVER_MISS_TTL = 7 * 24 * 3600 * 1000; // "no cover found" is remembered for a week
 const COVER_AUDIO_EXT = new Set(['mp3', 'm4a', 'm4b', 'aac', 'wav', 'flac', 'ogg', 'oga', 'opus', 'wma', 'aif', 'aiff']); // only songs have covers

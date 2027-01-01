@@ -738,6 +738,45 @@ async function step(name, fn) {
     assert.strictEqual(await covers.lookupOnline({ artist: 'New Order', title: 'Blue Monday' }, { httpGet: weak }), null, 'unrelated songs are not used as covers');
   });
 
+  // The phone runs the engine on nodejs-mobile's Node 18 build, whose V8 has no ICU data. Some
+  // regex literals that work in desktop Node then fail to COMPILE there (a SyntaxError for the whole
+  // file, before any try/catch can help): 1.2.0 shipped /[^\p{L}\p{N}]+/gu in covers.js and the app
+  // closed right after "Starting Tele2Drive". Keep such constructs out of the phone-side sources.
+  await step('phone runtime: node-side sources avoid Unicode property escapes the nodejs-mobile V8 rejects', async () => {
+    const files = [path.join(PROJ, 'main.js')];
+    for (const f of fs.readdirSync(path.join(PROJ, 'src'))) if (f.endsWith('.js')) files.push(path.join(PROJ, 'src', f));
+    assert.ok(files.length >= 6, 'found the node-side sources: ' + files.length);
+    // Blank out comments (respecting string literals) so a comment explaining the rule does not trip it.
+    const stripComments = (src) => {
+      let out = '', i = 0, q = null;
+      while (i < src.length) {
+        const c = src[i], n = src[i + 1];
+        if (q) {
+          out += c;
+          if (c === '\\') { out += n || ''; i += 2; continue; }
+          if (c === q) q = null;
+          i++; continue;
+        }
+        if (c === '\'' || c === '"' || c === '`') { q = c; out += c; i++; continue; }
+        if (c === '/' && n === '/') { while (i < src.length && src[i] !== '\n') i++; continue; }
+        if (c === '/' && n === '*') { i += 2; while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) { if (src[i] === '\n') out += '\n'; i++; } i += 2; continue; }
+        out += c; i++;
+      }
+      return out;
+    };
+    const bad = [];
+    for (const file of files) {
+      const rel = path.relative(PROJ, file).replace(/\\/g, '/');
+      const code = stripComments(fs.readFileSync(file, 'utf8'));
+      const re = /(^|[^\\])\\[pP]\{/g;
+      let m;
+      while ((m = re.exec(code))) bad.push(`${rel}:${code.slice(0, m.index + m[1].length).split('\n').length} has a \\p{…} property escape`);
+    }
+    assert.deepStrictEqual(bad, [], 'would stop the engine on the phone: ' + bad.join('; '));
+    // The guard itself must catch the construct that broke 1.2.0.
+    assert.ok(/(^|[^\\])\\[pP]\{/.test(String.raw`/[^\p{L}\p{N}]+/gu`), 'the guard recognises the \\p{L} form');
+  });
+
   await step('vault: locking hides files again; unlocking works a second time', async () => {
     const l = await post('/api/vault/lock');
     assert.strictEqual(l.data.state.locked, true);
