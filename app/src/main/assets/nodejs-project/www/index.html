@@ -169,6 +169,17 @@
   </div>
 </div>
 
+<!-- Media player (video / audio streamed from Telegram) -->
+<div id="playerOverlay" class="player hidden" role="dialog" aria-modal="true" aria-labelledby="playerName">
+  <header class="player-bar">
+    <button id="playerClose" class="icon-btn" aria-label="Close player"></button>
+    <div class="player-title"><strong id="playerName"></strong><span id="playerSub"></span></div>
+    <button id="playerDownload" class="icon-btn" aria-label="Download file"></button>
+  </header>
+  <div id="playerStage" class="player-stage"></div>
+  <p id="playerMsg" class="player-msg hidden" role="status"></p>
+</div>
+
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 <div id="busyOverlay" class="busy hidden"><span class="spinner"></span><span id="busyText">Working…</span></div>
 

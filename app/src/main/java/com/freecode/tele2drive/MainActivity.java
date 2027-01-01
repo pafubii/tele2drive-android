@@ -25,6 +25,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
 import android.webkit.URLUtil;
@@ -82,11 +83,20 @@ public class MainActivity extends Activity {
     private static final List<Long> sDownloadIds = Collections.synchronizedList(new ArrayList<>());
 
     private WebView webView;
+    private FrameLayout rootView;
     private View overlay;
     private TextView overlayTitle;
     private TextView overlayStatus;
     private ProgressBar overlayProgress;
     private Button overlayRetry;
+
+    // Fullscreen HTML5 video (WebChromeClient.onShowCustomView): the <video> view is moved into the
+    // activity's root while fullscreen, and the WebView (and its boot overlay) is hidden meanwhile.
+    private View customView;
+    private WebChromeClient.CustomViewCallback customViewCallback;
+    private int savedWebViewVisibility = View.VISIBLE;
+    private int savedOverlayVisibility = View.GONE;
+    private boolean playerWantsAwake = false;
 
     private int port = 0;
     private String token = "";
@@ -127,6 +137,7 @@ public class MainActivity extends Activity {
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(bg);
+        rootView = root;
 
         webView = new WebView(this);
         webView.setLayoutParams(new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -287,6 +298,20 @@ public class MainActivity extends Activity {
                 }
                 return true;
             }
+
+            @Override
+            public void onShowCustomView(View view, CustomViewCallback callback) {
+                if (destroyed) {
+                    try { callback.onCustomViewHidden(); } catch (Throwable ignored) {}
+                    return;
+                }
+                showFullscreen(view, callback);
+            }
+
+            @Override
+            public void onHideCustomView() {
+                hideFullscreen();
+            }
         });
 
         // Fallback for plain links with a download attribute (the UI normally calls T2D.startDownload).
@@ -342,7 +367,7 @@ public class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
     }
 
-    /** Exposed to the local page as window.T2D. Keep it to these three methods. */
+    /** Exposed to the local page as window.T2D. Keep it to these methods. */
     public final class Bridge {
         @JavascriptInterface
         public void startDownload(String url, String name, String kind) {
@@ -354,9 +379,97 @@ public class MainActivity extends Activity {
             ui.post(() -> openExternalUrl(Uri.parse(url == null ? "" : url)));
         }
 
+        /** Keeps the screen on while the in-app media player is open. */
+        @JavascriptInterface
+        public void setKeepAwake(final boolean on) {
+            ui.post(() -> {
+                playerWantsAwake = on;
+                updateKeepScreenOn();
+            });
+        }
+
         @JavascriptInterface
         public String platform() {
             return "android";
+        }
+    }
+
+    // ---------------------------------------------------------------- Fullscreen video / keep awake
+
+    private void updateKeepScreenOn() {
+        if (playerWantsAwake || customView != null) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+    }
+
+    private void showFullscreen(View view, WebChromeClient.CustomViewCallback callback) {
+        if (customView != null) {
+            // Already showing a custom view: refuse the previous one, like the Android docs recommend.
+            if (customViewCallback != null) {
+                try { customViewCallback.onCustomViewHidden(); } catch (Throwable ignored) {}
+            }
+            removeCustomView();
+        }
+        if (rootView == null || webView == null) {
+            try { callback.onCustomViewHidden(); } catch (Throwable ignored) {}
+            return;
+        }
+        customView = view;
+        customViewCallback = callback;
+        savedWebViewVisibility = webView.getVisibility();
+        savedOverlayVisibility = overlay != null ? overlay.getVisibility() : View.GONE;
+        view.setBackgroundColor(Color.BLACK);
+        rootView.addView(view, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        if (overlay != null) overlay.setVisibility(View.GONE);
+        webView.setVisibility(View.INVISIBLE);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        updateKeepScreenOn();
+        applyImmersive(true);
+    }
+
+    /** Leaves fullscreen video (back button, the video's exit-fullscreen control, or the page leaving fullscreen). */
+    private void hideFullscreen() {
+        if (customView == null) return;
+        WebChromeClient.CustomViewCallback cb = customViewCallback;
+        removeCustomView();
+        if (cb != null) {
+            try { cb.onCustomViewHidden(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void removeCustomView() {
+        View v = customView;
+        customView = null;
+        customViewCallback = null;
+        if (rootView != null && v != null) {
+            try { rootView.removeView(v); } catch (Throwable ignored) {}
+        }
+        if (webView != null) {
+            try { webView.setVisibility(savedWebViewVisibility); } catch (Throwable ignored) {}
+        }
+        if (overlay != null) {
+            try { overlay.setVisibility(savedOverlayVisibility); } catch (Throwable ignored) {}
+        }
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        updateKeepScreenOn();
+        applyImmersive(false);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyImmersive(boolean on) {
+        View decor = getWindow().getDecorView();
+        if (on) {
+            decor.setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        } else {
+            decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
         }
     }
 
@@ -763,6 +876,11 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        // Fullscreen video: back leaves fullscreen first, not the page.
+        if (customView != null) {
+            hideFullscreen();
+            return;
+        }
         if (overlay.getVisibility() == View.VISIBLE) {
             // While booting or showing a boot error, back leaves the app.
             finish();
@@ -778,6 +896,14 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        if (customView != null) {
+            View v = customView;
+            customView = null;
+            customViewCallback = null;
+            try { if (rootView != null) rootView.removeView(v); } catch (Throwable ignored) {}
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+        playerWantsAwake = false;
         if (filePathCallback != null) {
             try { filePathCallback.onReceiveValue(null); } catch (Throwable ignored) {}
             filePathCallback = null;

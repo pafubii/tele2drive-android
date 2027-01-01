@@ -48,7 +48,13 @@ async function download(p) {
 const results = [];
 async function step(name, fn) {
   try { await fn(); results.push({ ok: true, name }); console.log('  ok  -', name); }
-  catch (e) { results.push({ ok: false, name, err: e.message }); console.log('  FAIL-', name, '::', e.message); }
+  catch (e) {
+    // Point at the failing assertion line (the stack's first frame inside this file).
+    const where = ((e.stack || '').split('\n').find((l) => /test-all\.js|test\\test-all/.test(l)) || (e.stack || '').split('\n')[1] || '').trim();
+    const msg = String(e.message || e).replace(/\s*\n\s*/g, ' ');
+    results.push({ ok: false, name, err: msg + (where ? ' @ ' + where : '') });
+    console.log('  FAIL-', name, '::', msg, where ? '@ ' + where : '');
+  }
 }
 
 (async () => {
@@ -325,6 +331,106 @@ async function step(name, fn) {
     assert.strictEqual((await download('/olá mundo.bin')).status, 200);
   });
 
+  await step('stream: inline playback, HEAD and byte ranges (single, open, suffix, unsatisfiable)', async () => {
+    const mp4 = Buffer.alloc(600000); for (let i = 0; i < mp4.length; i++) mp4[i] = (i * 7 + (i >> 8)) & 255;
+    const up = await upload('/Documents', 'clip.mp4', mp4);
+    assert.strictEqual(up.status, 200, JSON.stringify(up.data));
+    const S = '/api/stream?path=' + encodeURIComponent('/Documents/clip.mp4');
+    assert.strictEqual((await get(S, { token: '' })).status, 401, 'stream needs the token');
+    const full = await get(S);
+    assert.strictEqual(full.status, 200);
+    assert.strictEqual(full.headers.get('content-type'), 'video/mp4');
+    assert.strictEqual(full.headers.get('accept-ranges'), 'bytes');
+    assert.ok(String(full.headers.get('content-disposition')).startsWith('inline;'), 'inline disposition: ' + full.headers.get('content-disposition'));
+    assert.strictEqual(full.headers.get('content-length'), String(mp4.length));
+    assert.ok(full.data.equals(mp4), 'full stream equals the upload');
+    // a single range in the middle (crosses the fake backend's 256 KiB read chunks)
+    const mid = await get(S, { headers: { Range: 'bytes=262000-524400' } });
+    assert.strictEqual(mid.status, 206);
+    assert.strictEqual(mid.headers.get('content-range'), `bytes 262000-524400/${mp4.length}`);
+    assert.strictEqual(mid.headers.get('content-length'), String(524400 - 262000 + 1));
+    assert.ok(mid.data.equals(mp4.subarray(262000, 524401)), '206 body is the requested slice');
+    // start-only (what the player asks for first), suffix and end-past-EOF ranges
+    const open = await get(S, { headers: { Range: 'bytes=599990-' } });
+    assert.strictEqual(open.status, 206);
+    assert.strictEqual(open.headers.get('content-range'), `bytes 599990-599999/${mp4.length}`);
+    assert.ok(open.data.equals(mp4.subarray(599990)));
+    const suffix = await get(S, { headers: { Range: 'bytes=-500' } });
+    assert.strictEqual(suffix.status, 206);
+    assert.strictEqual(suffix.headers.get('content-range'), `bytes ${mp4.length - 500}-${mp4.length - 1}/${mp4.length}`);
+    assert.ok(suffix.data.equals(mp4.subarray(mp4.length - 500)));
+    const clamped = await get(S, { headers: { Range: 'bytes=599990-999999999' } });
+    assert.strictEqual(clamped.status, 206);
+    assert.ok(clamped.data.equals(mp4.subarray(599990)), 'end past EOF is clamped');
+    // unsatisfiable and unsupported range headers
+    const bad = await get(S, { headers: { Range: 'bytes=600000-' } });
+    assert.strictEqual(bad.status, 416);
+    assert.strictEqual(bad.headers.get('content-range'), `bytes */${mp4.length}`);
+    const multi = await get(S, { headers: { Range: 'bytes=0-1,5-6' } });
+    assert.strictEqual(multi.status, 200);
+    assert.ok(multi.data.equals(mp4), 'multi-range header ignored: whole file');
+    // HEAD reports headers without a body
+    const head = await fetch(BASE + S, { method: 'HEAD', headers: { Range: 'bytes=10-19', 'x-t2d-token': TOKEN } });
+    assert.strictEqual(head.status, 206);
+    assert.strictEqual(head.headers.get('content-length'), '10');
+    assert.strictEqual(head.headers.get('content-range'), `bytes 10-19/${mp4.length}`);
+    assert.strictEqual((await head.arrayBuffer()).byteLength, 0);
+    // downloads honour Range too (DownloadManager resumes) and stay attachments
+    const dl = await get('/api/download?path=' + encodeURIComponent('/Documents/clip.mp4'), { headers: { Range: 'bytes=0-9' } });
+    assert.strictEqual(dl.status, 206);
+    assert.strictEqual(dl.headers.get('content-type'), 'application/octet-stream');
+    assert.ok(String(dl.headers.get('content-disposition')).startsWith('attachment;'));
+    assert.ok(dl.data.equals(mp4.subarray(0, 10)));
+    // audio type, unknown type, empty file, errors
+    assert.strictEqual((await upload('/Documents', 'song.mp3', Buffer.alloc(2000, 3))).status, 200);
+    const song = await get('/api/stream?path=' + encodeURIComponent('/Documents/song.mp3'));
+    assert.strictEqual(song.headers.get('content-type'), 'audio/mpeg');
+    assert.ok(song.data.equals(Buffer.alloc(2000, 3)));
+    assert.strictEqual((await get('/api/stream?path=' + encodeURIComponent('/Documents/sub/note.txt'))).headers.get('content-type'), 'application/octet-stream');
+    assert.strictEqual((await upload('/Documents', 'blank.mp4', '')).status, 200);
+    const blank = await get('/api/stream?path=' + encodeURIComponent('/Documents/blank.mp4'));
+    assert.strictEqual(blank.status, 200);
+    assert.strictEqual(blank.headers.get('content-length'), '0');
+    assert.strictEqual((await get('/api/stream?path=' + encodeURIComponent('/Documents/blank.mp4'), { headers: { Range: 'bytes=0-' } })).status, 416);
+    assert.strictEqual((await get('/api/stream?path=' + encodeURIComponent('/Documents/missing.mp4'))).status, 404);
+    assert.strictEqual((await get('/api/stream?path=' + encodeURIComponent('/Documents'))).status, 400);
+    // player streams are not listed as downloads in Transfers; the /api/download above is
+    const dls = engine.transfers.filter((t) => t.type === 'download' && t.name === 'clip.mp4');
+    assert.strictEqual(dls.length, 1, 'only the DownloadManager file is a transfer: ' + JSON.stringify(dls));
+  });
+
+  await step('stream: byte ranges across several Telegram parts and seeks inside a later part', async () => {
+    const p1 = Buffer.alloc(600000), p2 = Buffer.alloc(300000);
+    for (let i = 0; i < p1.length; i++) p1[i] = (i * 13 + 1) & 255;
+    for (let i = 0; i < p2.length; i++) p2[i] = (i * 5 + 200) & 255;
+    const id1 = ++fake.__state.nextMsgId, id2 = ++fake.__state.nextMsgId;
+    fake.__state.msgs.set('tdc:' + id1, { data: p1, caption: 'part 1', name: 'two.bin.parte001', ref: null, plainSize: p1.length, at: Date.now() });
+    fake.__state.msgs.set('tdc:' + id2, { data: p2, caption: 'part 2', name: 'two.bin.parte002', ref: null, plainSize: p2.length, at: Date.now() });
+    engine.index.putFile('/Documents/two.bin', { size: p1.length + p2.length, mtime: Date.now(), parts: [{ msgId: id1, size: p1.length }, { msgId: id2, size: p2.length }] });
+    engine.index.saveNow();
+    const whole = Buffer.concat([p1, p2]);
+    const S = '/api/stream?path=' + encodeURIComponent('/Documents/two.bin');
+    const full = await get(S);
+    assert.strictEqual(full.status, 200);
+    assert.strictEqual(full.headers.get('content-type'), 'application/octet-stream');
+    assert.strictEqual(full.headers.get('content-length'), String(whole.length));
+    assert.ok(full.data.equals(whole), 'parts are joined in order');
+    const cross = await get(S, { headers: { Range: 'bytes=599985-600020' } });
+    assert.strictEqual(cross.status, 206);
+    assert.strictEqual(cross.headers.get('content-range'), `bytes 599985-600020/${whole.length}`);
+    assert.ok(cross.data.equals(whole.subarray(599985, 600021)), 'range crossing a part boundary');
+    const second = await get(S, { headers: { Range: 'bytes=700000-700099' } });
+    assert.strictEqual(second.status, 206);
+    assert.strictEqual(second.headers.get('content-range'), `bytes 700000-700099/${whole.length}`);
+    assert.ok(second.data.equals(p2.subarray(100000, 100100)), 'range inside the second part maps to its own offset');
+    const tail = await get(S, { headers: { Range: 'bytes=-100' } });
+    assert.strictEqual(tail.status, 206);
+    assert.ok(tail.data.equals(p2.subarray(p2.length - 100)), 'suffix range lands in the last part');
+    const last = await get(S, { headers: { Range: 'bytes=899999-' } });
+    assert.ok(last.data.equals(whole.subarray(899999)));
+    assert.strictEqual((await get(S, { headers: { Range: 'bytes=900000-' } })).status, 416);
+  });
+
   await step('vault: locked drive refuses uploads and downloads', async () => {
     const { cofre } = cifra.criarCofre('vault-pass-1');
     engine.index.meta.cifra = cofre; engine.index.changed(); engine.index.saveNow();
@@ -359,6 +465,38 @@ async function step(name, fn) {
     assert.strictEqual(d.buf.toString('utf8'), plain, 'download decrypts to the original bytes');
     await engine.flushBackups();
     assert.ok(fake.__state.index.json.meta.cifra, 'encrypted index snapshot kept');
+  });
+
+  await step('vault: encrypted media streams and seeks (decrypted from the requested byte offset)', async () => {
+    const plain = Buffer.alloc(700000); for (let i = 0; i < plain.length; i++) plain[i] = (i * 29 + (i >> 7) + 5) & 255;
+    const up = await upload('/Documents', 'secret.mp4', plain);
+    assert.strictEqual(up.status, 200, JSON.stringify(up.data));
+    const node = engine.index.get('/Documents/secret.mp4');
+    assert.ok(node.parts[0].cx, 'stored encrypted');
+    const S = '/api/stream?path=' + encodeURIComponent('/Documents/secret.mp4');
+    const full = await get(S);
+    assert.strictEqual(full.status, 200);
+    assert.strictEqual(full.headers.get('content-type'), 'video/mp4');
+    assert.ok(full.data.equals(plain), 'encrypted file decrypts to the original bytes when streamed');
+    for (const [a, b] of [[0, 15], [1, 16], [17, 33], [300000, 450000], [262100, 262200], [699950, 699999]]) {
+      const r = await get(S, { headers: { Range: `bytes=${a}-${b}` } });
+      assert.strictEqual(r.status, 206, `range ${a}-${b}`);
+      assert.strictEqual(r.headers.get('content-range'), `bytes ${a}-${b}/${plain.length}`);
+      assert.ok(r.data.equals(plain.subarray(a, b + 1)), `decrypted range ${a}-${b} matches the plaintext`);
+    }
+    const tail = await get(S, { headers: { Range: 'bytes=-64' } });
+    assert.ok(tail.data.equals(plain.subarray(plain.length - 64)), 'suffix range on an encrypted file');
+    const head = await fetch(BASE + S, { method: 'HEAD', headers: { 'x-t2d-token': TOKEN } });
+    assert.strictEqual(head.status, 200);
+    assert.strictEqual(head.headers.get('content-length'), String(plain.length));
+    // locking the vault closes the stream endpoint as well
+    const l = await post('/api/vault/lock');
+    assert.strictEqual(l.data.state.locked, true);
+    assert.strictEqual((await get(S)).status, 403);
+    assert.strictEqual((await get(S, { headers: { Range: 'bytes=0-9' } })).status, 403);
+    const u = await post('/api/vault/unlock', { password: 'vault-pass-1' });
+    assert.strictEqual(u.status, 200);
+    assert.ok((await get(S, { headers: { Range: 'bytes=500000-500099' } })).data.equals(plain.subarray(500000, 500100)), 'streams again after unlocking');
   });
 
   await step('vault: locking hides files again; unlocking works a second time', async () => {

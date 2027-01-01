@@ -9,11 +9,16 @@ and this app see the same files, folders and encryption vault.
 | --- | --- | --- | --- |
 | ![API key form](docs/screenshots/sign-in.png) | ![Drive](docs/screenshots/drive.png) | ![Item actions](docs/screenshots/item-actions.png) | ![Settings](docs/screenshots/settings.png) |
 
+| Stream audio | Stream video (a file the phone cannot decode) |
+| --- | --- |
+| ![Audio player](docs/screenshots/player-audio.png) | ![Video player](docs/screenshots/player-video.png) |
+
 > Screenshots come from the automated UI test run (fake Telegram backend, demo data).
 
 ## What it is – and what it is not
 
-- **Is:** a self-contained app: browse folders, upload from the phone, download to `Downloads/Tele2Drive`,
+- **Is:** a self-contained app: browse folders, play video and audio straight from the drive
+  (streamed, not downloaded first), upload from the phone, download to `Downloads/Tele2Drive`,
   rename, delete, search, refresh from Telegram, and the optional encryption vault.
 - **Is not:** a `T:` drive mount (Android has no drive letters) and it does not run Electron or any
   Windows code.
@@ -40,6 +45,12 @@ so uninstall the release build first (Android refuses to update an app with a di
 
 - **Upload** – the + button opens the system file picker; files are uploaded to the current folder
   (top-level folders get their own private Telegram channel).
+- **Play** – tap a video or audio file and choose *Play video* / *Play audio*. The file starts playing
+  right away inside the app while it is still being read from Telegram; nothing is downloaded to the
+  phone first. Dragging the progress bar seeks, which fetches only the bytes needed from the new
+  position (encrypted files are decrypted on the fly, byte-exact, while the vault is unlocked). The
+  button in the player's top bar downloads the file instead, and the screen stays on while the player
+  is open. Video can go fullscreen from the video controls; the phone's back button closes the player.
 - **Download** – *Download* in the item sheet hands the file to Android's DownloadManager; it lands in
   `Downloads/Tele2Drive/` and a notification appears when it's done.
 - **Rename / Delete / New folder / Search** work like on the desktop.
@@ -62,7 +73,16 @@ Node.js 18.20.4 runtime (nodejs-mobile v18.20.4, libnode.so per ABI)
 
 - `app/src/main/java/.../MainActivity.java` – a plain `android.app.Activity` with a WebView, an overlay
   while the engine starts, and a small JS bridge: `startDownload(url, name, kind)`, `openExternal(url)`,
-  `platform()`. Downloads only accept URLs on the local `127.0.0.1:<port>` server.
+  `setKeepAwake(on)`, `platform()`. Downloads only accept URLs on the local `127.0.0.1:<port>` server.
+  It also hosts the fullscreen video view (`WebChromeClient.onShowCustomView`) and sends the back
+  button to it before the page.
+- Playback uses the WebView's own `<video>` / `<audio>` element pointed at `/api/stream?path=…&t=…`.
+  That endpoint sends `Accept-Ranges: bytes` and answers `Range` requests with `206 Partial Content`
+  (or `416`), mapping the requested byte range onto the Telegram parts of the file and reading only
+  those parts through `src/telegram.js` `readRange` (which decrypts AES-CTR from any offset). Files up
+  to 1900 MiB per Telegram part are joined transparently; player streams are not added to the Transfers
+  list. `/api/download` returns the same bytes as an attachment for DownloadManager and also honours
+  `Range`, so interrupted downloads can resume.
 - `app/src/main/cpp/native-lib.cpp` – JNI shim that calls `node::Start` in `libnode.so`.
 - `app/src/main/assets/nodejs-project/` – the mobile backend (`main.js`, `src/mobile-engine.js`, reused
   pure-JS Tele2Drive modules) and the web UI (`www/`).
@@ -132,24 +152,32 @@ keytool -genkeypair -v -keystore tele2drive-release.keystore -alias tele2drive \
 ## Tests
 
 ```powershell
-npm test                      # backend: 23 integration checks, no network, no Telegram account needed
+npm test                      # backend: 26 integration checks, no network, no Telegram account needed
 
 # UI (headless Chrome at phone size, against the same fake backend):
 npm run test:ui:server        # terminal 1: serves the real backend + Web UI on 127.0.0.1:47995
-npm run test:ui               # terminal 2: drives it with Chrome DevTools, 17 checks, screenshots -> test/.out/shots
+npm run test:ui               # terminal 2: drives it with Chrome DevTools, 20 checks, screenshots -> test/.out/shots
 ```
 
 - `test/test-all.js` runs the real HTTP server + `MobileEngine` in-process against `test/fake-telegram.js`
   (an in-memory stand-in for `src/telegram.js`): auth flow, key validation, folders, uploads, downloads,
   nested/unicode/binary names, empty files, replace, search, rename, delete, folder remove/restore,
-  refresh, backup/restore, vault lock/unlock, encrypted round-trip.
+  refresh, backup/restore, vault lock/unlock, encrypted round-trip, and streaming: Content-Type and
+  inline disposition, `HEAD`, full body, single / open-ended / suffix / clamped / unsatisfiable /
+  multi-range requests, ranges across several Telegram parts, encrypted files decrypted at the
+  requested offset (locked vault → 403, unlocked → bytes), token and 404/400 errors, and that player
+  streams do not appear as transfers.
 - `test/ui-drive.js` uses the installed Chrome/Chromium (set `CHROME_PATH` if it is not in the default
   Windows location) over the DevTools protocol; it stubs `window.T2D` and checks the bridge calls,
-  file uploads through the file input, the item sheet, rename, search, transfers, settings, and that
+  file uploads through the file input, the item sheet, rename, search, transfers, settings, that
   typing into the API-key, phone, code, search and rename fields keeps focus and text across the 1.5 s
-  state poll.
+  state poll, and the player: an uploaded WAV file is streamed through `/api/stream` (a real `206`
+  range response), decodes and plays inside the page, downloads through the player button, and closes
+  with the back button or the X (releasing keep-awake and stopping the media); an MP4 whose bytes are
+  not decodable opens the video player with `playsinline` and shows the "can't be played here" message.
 - Neither test runs the APK on a device. On-device behaviour of `libnode.so` start-up, the WebView file
-  chooser, DownloadManager and notifications is not covered by automation.
+  chooser, DownloadManager, notifications, real video/audio codecs in the phone's WebView, fullscreen
+  video and playback smoothness over a real Telegram connection are not covered by automation.
 
 ## Project layout
 
@@ -175,9 +203,25 @@ docs/screenshots/                            README images
   sandbox: `adb shell run-as com.freecode.tele2drive cat files/crash.log`.
 - nodejs-mobile can start only one Node runtime per process; the app therefore ends its process when
   you leave it, unless a download is still being served to DownloadManager.
+- Playback uses the codecs built into the phone's Android System WebView. MP4 (H.264/H.265 + AAC),
+  WebM, MP3, M4A/AAC, OGG/Opus, WAV and (on most phones) FLAC play directly. Containers the WebView has
+  no decoder for — typically AVI, WMV, FLV, some MKV/AC3 files, or exotic audio codecs — show a message
+  in the player; use its download button and open the file in another app then.
+- Playback continues while the screen is on; leaving the app (home / switching apps) ends the process,
+  as noted above, so audio does not keep playing in the background.
+- Seeking asks Telegram for the needed bytes, so the wait after a jump depends on the connection —
+  usually a second or two, longer for 4K files. Watched data is not stored on the phone; only the
+  first and last 1 MiB chunk of a file are kept in the engine's existing on-disk preview cache, which
+  lets playback start quickly.
 
 ## Changes
 
+- **1.1.0** – in-app streaming player: *Play video* / *Play audio* in the item sheet plays files
+  directly from the drive without downloading them first, with the WebView's native controls, seeking
+  and (for video) fullscreen; encrypted files are decrypted on the fly while the vault is unlocked.
+  New `/api/stream` endpoint with HTTP Range support (`206`/`416`/`HEAD`), byte ranges mapped across
+  Telegram parts; `/api/download` also honours `Range` now. Fullscreen video, back-button handling and
+  keep-screen-on added to the Android shell. Tests: 26 backend checks, 20 UI checks.
 - **1.0.1** – fixed the soft keyboard closing while typing: the 1.5 s state poll rebuilt the sign-in
   card and destroyed the focused input. The form is now rebuilt only when it actually changes and keeps
   typed text and focus when it does. Added a repo-ready build (fetch script, Gradle wrapper, lockfile).

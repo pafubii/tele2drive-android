@@ -22,11 +22,24 @@ fs.rmSync(tmpDir, { recursive: true, force: true });
 fs.mkdirSync(tmpDir, { recursive: true });
 fs.writeFileSync(path.join(tmpDir, 'hello.txt'), 'hello from the phone UI\n'.repeat(40));
 fs.writeFileSync(path.join(tmpDir, 'vacation photo.jpg'), Buffer.alloc(30000, 0x41));
+// A real playable file for the player test: 1 s of 440 Hz mono 16-bit PCM WAV (Chrome decodes PCM WAV itself).
+function makeWav(seconds = 1, rate = 8000, freq = 440) {
+  const n = Math.floor(seconds * rate);
+  const buf = Buffer.alloc(44 + n * 2);
+  buf.write('RIFF', 0); buf.writeUInt32LE(36 + n * 2, 4); buf.write('WAVE', 8);
+  buf.write('fmt ', 12); buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(rate, 24); buf.writeUInt32LE(rate * 2, 28); buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34);
+  buf.write('data', 36); buf.writeUInt32LE(n * 2, 40);
+  for (let i = 0; i < n; i++) buf.writeInt16LE(Math.round(Math.sin(2 * Math.PI * freq * i / rate) * 9000), 44 + i * 2);
+  return buf;
+}
+fs.writeFileSync(path.join(tmpDir, 'tone.wav'), makeWav());
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
 const consoleErrors = [];
 const failedRequests = [];
+const streamResponses = []; // HTTP statuses seen for /api/stream (the in-app media player)
 
 const chrome = spawn(CHROME, [
   '--headless=new', '--disable-gpu', '--hide-scrollbars', '--mute-audio', '--no-first-run', '--no-default-browser-check',
@@ -120,6 +133,9 @@ async function waitJson(url, timeout = 15000) {
       consoleErrors.push('LOG ' + m.params.entry.text + ' ' + (m.params.entry.url || ''));
     } else if (m.method === 'Network.responseReceived' && m.params.response.status >= 400) {
       failedRequests.push(m.params.response.status + ' ' + m.params.response.url);
+      if (m.params.response.url.includes('/api/stream')) streamResponses.push(m.params.response.status);
+    } else if (m.method === 'Network.responseReceived' && m.params.response.url.includes('/api/stream')) {
+      streamResponses.push(m.params.response.status);
     } else if (m.method === 'Network.loadingFailed' && !m.params.canceled) {
       failedRequests.push('FAILED ' + m.params.errorText + ' ' + (m.params.requestId || ''));
     }
@@ -133,8 +149,8 @@ async function waitJson(url, timeout = 15000) {
   await send('Emulation.setDeviceMetricsOverride', { width: 412, height: 915, deviceScaleFactor: 2, mobile: true });
   await send('Emulation.setTouchEmulationEnabled', { enabled: true });
 
-  // A stub for the Android bridge so the download / external-link calls can be verified.
-  await send('Page.addScriptToEvaluateOnNewDocument', { source: `window.T2D = { calls: [], startDownload(u, n, k) { this.calls.push({ fn: 'startDownload', u, n, k }); }, openExternal(u) { this.calls.push({ fn: 'openExternal', u }); }, platform() { return 'android'; } };` });
+  // A stub for the Android bridge so the download / external-link / keep-awake calls can be verified.
+  await send('Page.addScriptToEvaluateOnNewDocument', { source: `window.T2D = { calls: [], startDownload(u, n, k) { this.calls.push({ fn: 'startDownload', u, n, k }); }, openExternal(u) { this.calls.push({ fn: 'openExternal', u }); }, setKeepAwake(on) { this.calls.push({ fn: 'setKeepAwake', on }); }, platform() { return 'android'; } };` });
 
   await send('Page.navigate', { url: APP_URL });
 
@@ -290,6 +306,91 @@ async function waitJson(url, timeout = 15000) {
     assert(ext.length === 1, 'no extra calls');
   });
 
+  await step('player: audio file streams from /api/stream, plays without downloading, and closes with back', async () => {
+    const doc = await send('DOM.getDocument', { depth: 1 });
+    const node = await send('DOM.querySelector', { nodeId: doc.root.nodeId, selector: '#fileInput' });
+    await send('DOM.setFileInputFiles', { nodeId: node.nodeId, files: [path.join(tmpDir, 'tone.wav')] });
+    await waitFor(`document.querySelector('#fileList').innerText.includes('tone.wav')`, 10000, 'tone.wav uploaded');
+    await waitFor(`!document.querySelector('#uploadMini') || document.querySelector('#uploadMini').classList.contains('hidden')`, 10000, 'upload finished');
+    await sleep(300);
+    await js(`window.T2D.calls = []`);
+    await js(`[...document.querySelectorAll('#fileList .file-card')].find((e) => e.innerText.includes('tone.wav')).click()`);
+    await waitFor(`!document.querySelector('#sheetOverlay').classList.contains('hidden')`, 3000, 'item sheet');
+    const st = await text('#sheet');
+    for (const s of ['Play audio', 'Streams from Telegram', 'Download', 'Rename', 'Delete']) assert(st.includes(s), 'audio sheet missing "' + s + '": ' + st);
+    await waitFor(`document.querySelector('#toast').classList.contains('hidden')`, 6000, 'upload toast gone before the screenshot');
+    await shot('08a-item-sheet-audio');
+    assert((await clickText('#sheetItems button', 'Play audio')) === 'ok', 'click play audio');
+    await waitFor(`!document.querySelector('#playerOverlay').classList.contains('hidden') && !!document.querySelector('#playerOverlay audio.player-el')`, 4000, 'player overlay with an audio element');
+    const info = await js(`(() => { const a = document.querySelector('#playerOverlay audio.player-el'); return { src: a.getAttribute('src'), controls: a.controls, title: document.querySelector('#playerName').textContent, sub: document.querySelector('#playerSub').textContent }; })()`);
+    assert(info.src === '/api/stream?path=%2FDocs%2Ftone.wav&t=uitest', 'stream url: ' + info.src);
+    assert(info.controls, 'native audio controls are shown');
+    assert(info.title === 'tone.wav', 'player title: ' + info.title);
+    assert(/streaming from Telegram/.test(info.sub), 'player subtitle: ' + info.sub);
+    let calls = await js(`window.T2D.calls`);
+    assert(calls.some((c) => c.fn === 'setKeepAwake' && c.on === true), 'screen is kept awake while the player is open: ' + JSON.stringify(calls));
+    // The media element pulls real bytes from /api/stream and decodes them: metadata arrives and playback advances.
+    await waitFor(`(() => { const a = document.querySelector('#playerOverlay audio.player-el'); return !!a && a.readyState >= 2 && Math.abs(a.duration - 1) < 0.05; })()`, 8000, 'audio metadata loaded from the stream (duration ~1 s)');
+    await js(`(() => { const a = document.querySelector('#playerOverlay audio.player-el'); a.muted = true; return a.play().then(() => 'playing', (e) => 'blocked: ' + e.message); })()`);
+    await waitFor(`(() => { const a = document.querySelector('#playerOverlay audio.player-el'); return !!a && !a.paused && a.currentTime > 0.25; })()`, 8000, 'playback advancing (currentTime > 0.25 s)');
+    assert((await js(`document.querySelector('#playerMsg').classList.contains('hidden')`)), 'no status/error message while playing: ' + (await text('#playerMsg')));
+    await waitFor(`document.querySelector('#toast').classList.contains('hidden')`, 6000, 'upload toast gone before the player screenshot');
+    await shot('08b-player-audio');
+    // Download from inside the player goes through the Android bridge; the player stays open.
+    await js(`window.T2D.calls = []`);
+    await js(`document.querySelector('#playerDownload').click()`);
+    await sleep(250);
+    calls = await js(`window.T2D.calls`);
+    assert(calls.length === 1 && calls[0].fn === 'startDownload' && calls[0].u.startsWith('/api/download?path=%2FDocs%2Ftone.wav') && calls[0].u.includes('t=uitest') && calls[0].n === 'tone.wav' && calls[0].k === 'audio', 'download from the player: ' + JSON.stringify(calls));
+    assert(!(await js(`document.querySelector('#playerOverlay').classList.contains('hidden')`)), 'player stays open after asking for a download');
+    // Phone back button (history back) closes the player, stops the stream and releases the screen.
+    await js(`history.back()`);
+    await waitFor(`document.querySelector('#playerOverlay').classList.contains('hidden') && !document.querySelector('#playerOverlay audio')`, 4000, 'player closed by back');
+    calls = await js(`window.T2D.calls`);
+    assert(calls.some((c) => c.fn === 'setKeepAwake' && c.on === false), 'keep-awake released when the player closes: ' + JSON.stringify(calls));
+    await waitFor(`document.querySelector('#fileList').innerText.includes('tone.wav')`, 5000, 'folder list restored after closing the player');
+    // The X button closes the player too and leaves no player entry in history.
+    await js(`[...document.querySelectorAll('#fileList .file-card')].find((e) => e.innerText.includes('tone.wav')).click()`);
+    await waitFor(`!document.querySelector('#sheetOverlay').classList.contains('hidden')`, 3000, 'item sheet again');
+    await clickText('#sheetItems button', 'Play audio');
+    await waitFor(`!document.querySelector('#playerOverlay').classList.contains('hidden') && !!document.querySelector('#playerOverlay audio.player-el')`, 4000, 'player reopened');
+    await js(`document.querySelector('#playerClose').click()`);
+    await waitFor(`document.querySelector('#playerOverlay').classList.contains('hidden') && !document.querySelector('#playerOverlay audio')`, 4000, 'player closed by its X button');
+    await waitFor(`history.state && history.state.t2d !== 'player'`, 4000, 'player history entry removed');
+    await waitFor(`document.querySelector('#fileList').innerText.includes('tone.wav')`, 5000, 'folder list restored after closing with X');
+    // The item card for the audio file and a text file stay untouched by the player.
+    assert(!(await js(`!!document.querySelector('#playerOverlay audio')`)), 'audio element removed from the page');
+  });
+
+  await step('player: video file opens the inline player; a clip the phone cannot decode says so', async () => {
+    fs.writeFileSync(path.join(tmpDir, 'clip.mp4'), Buffer.alloc(6000, 0x22));
+    const doc = await send('DOM.getDocument', { depth: 1 });
+    const node = await send('DOM.querySelector', { nodeId: doc.root.nodeId, selector: '#fileInput' });
+    await send('DOM.setFileInputFiles', { nodeId: node.nodeId, files: [path.join(tmpDir, 'clip.mp4')] });
+    await waitFor(`document.querySelector('#fileList').innerText.includes('clip.mp4')`, 10000, 'clip.mp4 uploaded');
+    await waitFor(`!document.querySelector('#uploadMini') || document.querySelector('#uploadMini').classList.contains('hidden')`, 10000, 'upload finished');
+    await sleep(300);
+    await js(`[...document.querySelectorAll('#fileList .file-card')].find((e) => e.innerText.includes('clip.mp4')).click()`);
+    await waitFor(`!document.querySelector('#sheetOverlay').classList.contains('hidden')`, 3000, 'item sheet');
+    const st = await text('#sheet');
+    assert(st.includes('Play video') && st.includes('Streams from Telegram'), 'video sheet offers streaming: ' + st);
+    await clickText('#sheetItems button', 'Play video');
+    await waitFor(`!document.querySelector('#playerOverlay').classList.contains('hidden') && !!document.querySelector('#playerOverlay video.player-el')`, 4000, 'video player opened');
+    const info = await js(`(() => { const v = document.querySelector('#playerOverlay video.player-el'); return { src: v.getAttribute('src'), controls: v.controls, inline: v.hasAttribute('playsinline'), title: document.querySelector('#playerName').textContent, audio: document.querySelector('#playerStage').classList.contains('audio') }; })()`);
+    assert(info.src === '/api/stream?path=%2FDocs%2Fclip.mp4&t=uitest', 'video stream url: ' + info.src);
+    assert(info.controls && info.inline && !info.audio && info.title === 'clip.mp4', 'video element attributes: ' + JSON.stringify(info));
+    // The bytes are not a real video, so the decoder rejects them: the player must explain that
+    // (and point at Download) instead of leaving a black screen. Real codecs are not tested here.
+    await waitFor(`(() => { const m = document.querySelector('#playerMsg'); return !m.classList.contains('hidden') && /can't be played here/.test(m.textContent); })()`, 8000, 'unsupported-format message shown');
+    const msg = await text('#playerMsg');
+    assert(/download/i.test(msg), 'error message points at the Download button: ' + msg);
+    await waitFor(`document.querySelector('#toast').classList.contains('hidden')`, 6000, 'toast gone');
+    await shot('08c-player-video-unsupported');
+    await js(`document.querySelector('#playerClose').click()`);
+    await waitFor(`document.querySelector('#playerOverlay').classList.contains('hidden') && !document.querySelector('#playerOverlay video')`, 4000, 'video player closed');
+    await waitFor(`document.querySelector('#fileList').innerText.includes('clip.mp4')`, 5000, 'folder list restored after the video player');
+  });
+
   await step('rename through the sheet + modal updates the list', async () => {
     await js(`[...document.querySelectorAll('#fileList .file-card')].find((e) => e.innerText.includes('hello.txt')).click()`);
     await waitFor(`!document.querySelector('#sheetOverlay').classList.contains('hidden')`, 3000, 'item sheet');
@@ -329,7 +430,7 @@ async function waitJson(url, timeout = 15000) {
     await waitFor(`document.querySelector('#fileList').innerText.includes('Docs')`, 5000, 'root list');
     await sleep(300);
     await shot('10-home-files');
-    assert((await text('#heroFiles')) === '2', 'hero files 2 (got ' + (await text('#heroFiles')) + ')');
+    assert((await text('#heroFiles')) === '4', 'hero files 4 (got ' + (await text('#heroFiles')) + ')');
     assert((await text('#heroFolders')) === '1', 'hero folders 1');
     assert((await text('#heroBytes')).endsWith('KB'), 'hero bytes KB: ' + (await text('#heroBytes')));
     console.log('     hero:', (await text('#heroBytes')), 'files', await text('#heroFiles'), 'folders', await text('#heroFolders'));
@@ -387,6 +488,13 @@ async function waitJson(url, timeout = 15000) {
     const t = await text('#authCard');
     assert(t.includes('Sign in to Telegram') && !t.includes('api_id'), 'phone form without API key form');
     await shot('16-after-signout');
+  });
+
+  await step('player stream requests reached the backend as partial content (206)', async () => {
+    assert(streamResponses.length >= 1, 'no /api/stream responses were seen: ' + JSON.stringify(streamResponses));
+    assert(streamResponses.every((s) => s === 206 || s === 200), 'unexpected /api/stream statuses: ' + JSON.stringify(streamResponses));
+    assert(streamResponses.filter((s) => s === 206).length >= 1, 'the player never used a range request: ' + JSON.stringify(streamResponses));
+    console.log('     /api/stream responses:', JSON.stringify(streamResponses));
   });
 
   // ---- report

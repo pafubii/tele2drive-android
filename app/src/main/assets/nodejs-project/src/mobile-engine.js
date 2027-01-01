@@ -14,11 +14,66 @@ const { mesclarIndices, migrarCategorias, reconciliarMensagensPrincipal, nomeSeg
 const cifra = require('./cifra');
 
 const PART_SIZE = 1900 * 1024 * 1024; // same 1900 MiB part limit as src/webdav.js
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const ENGINE_VERSION = '0.11.3';
 
 const comTempo = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('Telegram did not answer in time')), ms))]);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Content types for the in-app player (/api/stream). Anything not listed is served as
+// application/octet-stream; the player then reports that the format is not supported.
+const STREAM_MIME = {
+  mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mkv: 'video/x-matroska', mov: 'video/quicktime',
+  '3gp': 'video/3gpp', '3g2': 'video/3gpp2', ts: 'video/mp2t', m2ts: 'video/mp2t', mts: 'video/mp2t', ogv: 'video/ogg',
+  avi: 'video/x-msvideo', wmv: 'video/x-ms-wmv', flv: 'video/x-flv', mpg: 'video/mpeg', mpeg: 'video/mpeg',
+  mp3: 'audio/mpeg', m4a: 'audio/mp4', m4b: 'audio/mp4', aac: 'audio/aac', wav: 'audio/wav', flac: 'audio/flac',
+  ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg', wma: 'audio/x-ms-wma', aif: 'audio/aiff', aiff: 'audio/aiff',
+  mid: 'audio/midi', midi: 'audio/midi',
+};
+
+/** Media type for a file name, by extension (for the inline player stream). */
+function streamMime(name) {
+  const m = /\.([a-z0-9]+)$/i.exec(String(name || ''));
+  return (m && STREAM_MIME[m[1].toLowerCase()]) || 'application/octet-stream';
+}
+
+/**
+ * Parses a single-range "Range: bytes=..." header against a file of 'total' bytes.
+ * Returns null when there is no usable range (serve the whole file), { unsatisfiable: true } for a
+ * 416, or { start, end } (inclusive, clamped to the file).
+ */
+function parseRange(header, total) {
+  if (!header) return null;
+  const m = /^\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*$/i.exec(String(header));
+  if (!m) return null; // other units or several ranges at once: ignore the header
+  const a = m[1], b = m[2];
+  if (a === '' && b === '') return null;
+  if (!(total > 0)) return { unsatisfiable: true };
+  if (a === '') {
+    // "bytes=-N": the last N bytes.
+    const n = Number(b);
+    if (!Number.isFinite(n) || n <= 0) return { unsatisfiable: true };
+    return { start: Math.max(0, total - n), end: total - 1 };
+  }
+  const start = Number(a);
+  if (!Number.isSafeInteger(start) || start >= total) return { unsatisfiable: true };
+  const end = b === '' ? total - 1 : Math.min(Number(b), total - 1);
+  if (!Number.isSafeInteger(end) || end < start) return { unsatisfiable: true };
+  return { start, end };
+}
+
+/** Writes a chunk to the response, waiting when the socket buffer is full. Resolves false once the response is gone. */
+function writeTo(res, buf) {
+  if (res.destroyed || res.writableEnded) return Promise.resolve(false);
+  if (res.write(buf)) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const done = (ok) => { res.removeListener('drain', onDrain); res.removeListener('close', onClose); resolve(ok); };
+    const onDrain = () => done(true);
+    const onClose = () => done(false);
+    res.once('drain', onDrain);
+    res.once('close', onClose);
+  });
+}
 
 function normalizaTelefone(p) {
   let s = String(p || '').trim();
@@ -753,8 +808,31 @@ class MobileEngine {
     }
   }
 
-  /** Stream a file (joining parts and decrypting if needed) for the DownloadManager. */
-  async streamFile(p, req, res) {
+  /** Maps a byte range of the whole logical file onto (part, start, end) pieces of the Telegram parts. */
+  _sliceParts(parts, start, end) {
+    const out = [];
+    let base = 0;
+    for (const part of parts) {
+      const size = Math.max(0, Number(part && part.size) || 0);
+      const pStart = base, pEnd = base + size - 1;
+      base += size;
+      if (size <= 0 || pEnd < start) continue;
+      if (pStart > end) break;
+      out.push({ part, from: Math.max(start, pStart) - pStart, to: Math.min(end, pEnd) - pStart });
+    }
+    return out;
+  }
+
+  /**
+   * Send a file over HTTP, joining parts and decrypting on the fly (seekable: every part is read
+   * through TelegramStorage.readRange, which decrypts from the exact byte offset).
+   *   - default: plain download for the DownloadManager (attachment, application/octet-stream)
+   *   - { inline: true }: media stream for the in-app player — Content-Type from the extension,
+   *     Content-Disposition inline.
+   * Both honour a single "Range: bytes=..." header (206 / 416 / HEAD), which is what lets the
+   * player start before the file has arrived and jump around while watching or listening.
+   */
+  async streamFile(p, req, res, opts = {}) {
     this._ensureConnected();
     const src = norm(p);
     const node = this.index.get(src);
@@ -763,36 +841,53 @@ class MobileEngine {
     const needKey = (node.parts || []).some((pt) => pt && pt.cx);
     if (needKey && !(this.tg && this.tg.chave)) throw Object.assign(new Error('This file is encrypted. Unlock encryption in Settings first.'), { status: 403 });
     if (this._vaultLocked() && !needKey) throw Object.assign(new Error('Encryption is locked. Unlock it in Settings first.'), { status: 403 });
+    const inline = !!opts.inline;
     const name = baseOf(node.path);
+    const total = Math.max(0, Math.floor(Number(node.size) || 0));
     const ascii = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\\r\n]/g, '_');
-    res.writeHead(200, {
-      'Content-Type': 'application/octet-stream',
-      'Content-Length': String(node.size || 0),
-      'Content-Disposition': `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+    const headers = {
+      'Content-Type': inline ? streamMime(name) : 'application/octet-stream',
+      'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+      'Accept-Ranges': 'bytes',
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
-    });
-    if (!node.size) { res.end(); return; }
-    const t = this._newTransfer('download', name, node.path, node.size);
+    };
+    const range = parseRange(req.headers.range, total);
+    if (range && range.unsatisfiable) {
+      res.writeHead(416, { ...headers, 'Content-Range': `bytes */${total}`, 'Content-Length': '0' });
+      res.end();
+      return;
+    }
+    const start = range ? range.start : 0;
+    const end = range ? range.end : total - 1;
+    const length = total > 0 ? end - start + 1 : 0;
+    if (range) headers['Content-Range'] = `bytes ${start}-${end}/${total}`;
+    headers['Content-Length'] = String(length);
+    res.writeHead(range ? 206 : 200, headers);
+    if (req.method === 'HEAD' || !length) { res.end(); return; }
+
+    // Downloads show up in the Transfers view; player streams (and their seeks) do not.
+    const t = inline ? null : this._newTransfer('download', name, node.path, total);
     let aborted = false;
     const onClose = () => { if (!res.writableEnded) aborted = true; };
     res.on('close', onClose);
     try {
-      for (const part of node.parts || []) {
+      for (const { part, from, to } of this._sliceParts(node.parts || [], start, end)) {
         if (aborted) break;
-        const end = Math.max((part.size || 0) - 1, -1);
-        if (end < 0) continue;
-        for await (const buf of this.tg.readRange(part, 0, end)) {
+        for await (const buf of this.tg.readRange(part, from, to)) {
           if (aborted) break;
-          t.done += buf.length;
-          if (!res.write(buf)) await new Promise((r) => { res.once('drain', r); res.once('close', r); });
+          if (t) t.done += buf.length;
+          if (!(await writeTo(res, buf))) { aborted = true; break; }
         }
       }
-      if (!aborted) { res.end(); t.status = 'done'; t.finishedAt = Date.now(); }
-      else { t.status = 'cancelled'; t.finishedAt = Date.now(); }
+      if (!aborted && !res.writableEnded) {
+        res.end();
+        if (t) { t.status = 'done'; t.finishedAt = Date.now(); }
+      } else if (t) { t.status = 'cancelled'; t.finishedAt = Date.now(); }
     } catch (e) {
-      t.status = 'error'; t.error = e.errorMessage || e.message; t.finishedAt = Date.now();
-      this.log('Download failed:', name, '-', t.error);
+      if (aborted) { if (t) { t.status = 'cancelled'; t.finishedAt = Date.now(); } return; } // player seeked or closed: not an error
+      if (t) { t.status = 'error'; t.error = e.errorMessage || e.message; t.finishedAt = Date.now(); }
+      this.log(inline ? 'Stream failed:' : 'Download failed:', name, '-', (e && (e.errorMessage || e.message)) || e);
       try { res.destroy(e); } catch {}
       throw e;
     } finally {
@@ -856,4 +951,4 @@ class MobileEngine {
   }
 }
 
-module.exports = { MobileEngine, normalizaTelefone, PART_SIZE };
+module.exports = { MobileEngine, normalizaTelefone, PART_SIZE, streamMime, parseRange };

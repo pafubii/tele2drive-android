@@ -14,6 +14,7 @@ const ICONS = {
   lock: '<rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
   unlock: '<rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V8a4 4 0 0 1 7.5-2"/>',
   download: '<path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 20h16"/>',
+  play: '<path d="M7 4.8v14.4a.8.8 0 0 0 1.2.7l12-7.2a.8.8 0 0 0 0-1.4l-12-7.2a.8.8 0 0 0-1.2.7z" fill="currentColor" stroke="none"/>',
   upload: '<path d="M12 21V9m0 0 4.5 4.5M12 9l-4.5 4.5M4 4h16"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/>',
@@ -56,7 +57,7 @@ const S = {
   authTab: 'phone', authErr: '', authKey: '', phoneForm: false, forceKeyForm: false,
   lastStatus: '', prevLocked: null, transferTick: 0,
   uploadQueue: [], uploadRunning: false, uploadJobSeq: 0,
-  dialog: null, sheetOpen: false, modalOpen: false,
+  dialog: null, sheetOpen: false, modalOpen: false, player: null,
   settingsSig: '', toastTimer: null, pollFails: 0, connectedAt: 0,
 };
 const enc = encodeURIComponent;
@@ -142,6 +143,8 @@ function initIcons() {
   $('lockBadge').innerHTML = ic('lock', 34, 1.7);
   $('transfersRefresh').innerHTML = ic('refresh', 20);
   $('modalIcon').innerHTML = ic('info', 28);
+  $('playerClose').innerHTML = ic('x', 22);
+  $('playerDownload').innerHTML = ic('download', 21);
   document.querySelectorAll('.nav-ic').forEach((el) => { el.innerHTML = ic(el.dataset.ic, 23); });
   document.querySelectorAll('.eye[data-eye]').forEach((b) => { b.innerHTML = ic('eye', 20); });
 }
@@ -312,6 +315,7 @@ function handleState(st) {
     renderTransfers();
     updateUploadMini();
   } else {
+    closePlayer(true);
     showAuthScreen();
   }
 }
@@ -320,7 +324,7 @@ function renderLock() {
   $('lockGate').classList.toggle('hidden', !locked);
   $('filesArea').classList.toggle('hidden', locked);
   $('fab').classList.toggle('hidden', locked || S.view !== 'files');
-  if (locked) { $('lockGate').classList.remove('hidden'); closeSheet(); }
+  if (locked) { $('lockGate').classList.remove('hidden'); closeSheet(); closePlayer(true); }
 }
 
 // ───────────────────────── File browser ─────────────────────────
@@ -446,7 +450,10 @@ function openItemSheet(item) {
     : `${formatBytes(item.size)}${item.encrypted ? ' · Encrypted' : ''}${item.mtime ? ' · ' + formatDate(item.mtime) : ''}`;
   const items = [];
   if (isDir) items.push({ icon: 'folder', label: 'Open folder', sub: item.path, onClick: () => navigate(item.path) });
-  else items.push({ icon: 'download', label: 'Download', sub: item.empty ? 'Empty file' : 'Save to your Downloads folder and open it', onClick: () => downloadItem(item) });
+  else {
+    if (playerSupported(item)) items.push({ icon: 'play', label: kind === 'video' ? 'Play video' : 'Play audio', sub: 'Streams from Telegram — no full download first', onClick: () => openPlayer(item) });
+    items.push({ icon: 'download', label: 'Download', sub: item.empty ? 'Empty file' : 'Save to your Downloads folder and open it', onClick: () => downloadItem(item) });
+  }
   items.push({ icon: 'edit', label: 'Rename', sub: 'Only the index changes — nothing is re-uploaded', onClick: () => promptRename(item) });
   items.push({ icon: 'trash', label: 'Delete', sub: isDir ? 'Removes it from the drive' : 'Removes it from the drive and Telegram', danger: true, onClick: () => confirmDelete(item) });
   openSheet(item.name, sub, items);
@@ -461,6 +468,86 @@ function downloadItem(item) {
   const a = document.createElement('a');
   a.href = url; a.download = item.name; a.rel = 'noopener'; document.body.appendChild(a); a.click(); a.remove();
   toast('Download started.');
+}
+
+// ───────────────────────── Media player (streaming from Telegram) ─────────────────────────
+// Video and audio play straight from the drive: the <video>/<audio> element reads /api/stream,
+// which sends only the requested byte range from Telegram (decrypting on the fly if needed), so
+// nothing has to be downloaded to the phone first and seeking works like on the desktop.
+const PLAYABLE = new Set(['video', 'audio']);
+function playerSupported(item) { return !!(item && item.type === 'file' && !item.empty && PLAYABLE.has(kindOf(item.name))); }
+function playerMsg(text, isInfo) {
+  const el = $('playerMsg');
+  el.textContent = text || '';
+  el.className = 'player-msg' + (isInfo ? ' info' : '') + (text ? '' : ' hidden');
+}
+function setKeepAwake(on) {
+  try { if (window.T2D && typeof window.T2D.setKeepAwake === 'function') window.T2D.setKeepAwake(!!on); } catch {}
+}
+function mediaErrorText(code, kind) {
+  if (code === 3 || code === 4) return `This ${kind} format can't be played here — the phone's built-in player has no decoder for it. Use the download button above to save the file and open it in another app.`;
+  if (code === 2) return 'The stream from Telegram was interrupted. Check your connection and try again.';
+  return 'Playback failed. Check your connection and try again.';
+}
+function openPlayer(item) {
+  closeSheet();
+  if (!playerSupported(item)) return;
+  if (!S.state || S.state.locked) { toast('Unlock encryption first.', true); return; }
+  closePlayer(true);
+  const kind = kindOf(item.name);
+  const stage = $('playerStage');
+  stage.innerHTML = '';
+  stage.className = 'player-stage' + (kind === 'audio' ? ' audio' : '');
+  $('playerName').textContent = item.name;
+  $('playerSub').textContent = `${formatBytes(item.size)} · streaming from Telegram${item.encrypted ? ' · decrypted on the fly' : ''}`;
+  let el;
+  if (kind === 'audio') {
+    const art = document.createElement('div');
+    art.className = 'player-art'; art.innerHTML = ic('music', 64, 1.6);
+    stage.appendChild(art);
+    el = document.createElement('audio');
+    el.controls = true; el.preload = 'metadata';
+  } else {
+    el = document.createElement('video');
+    el.controls = true; el.preload = 'metadata';
+    el.setAttribute('playsinline', ''); el.setAttribute('webkit-playsinline', '');
+    el.setAttribute('controlslist', 'nodownload');
+  }
+  el.className = 'player-el';
+  el.setAttribute('aria-label', item.name);
+  const mine = () => S.player && S.player.el === el;
+  el.addEventListener('loadedmetadata', () => { if (mine()) playerMsg(''); });
+  el.addEventListener('canplay', () => { if (mine()) playerMsg(''); });
+  el.addEventListener('playing', () => { if (mine()) playerMsg(''); });
+  el.addEventListener('waiting', () => { if (mine() && !el.error) playerMsg('Buffering from Telegram…', true); });
+  el.addEventListener('error', () => { if (mine()) playerMsg(mediaErrorText(el.error ? el.error.code : 0, kind)); });
+  S.player = { item, el, kind, pushed: false };
+  stage.appendChild(el);
+  $('playerOverlay').classList.remove('hidden');
+  playerMsg('Opening from Telegram…', true);
+  // Remember the player in history so the phone's back button closes it instead of leaving the folder.
+  history.pushState({ t2d: 'player' }, '', location.href);
+  S.player.pushed = true;
+  setKeepAwake(true);
+  el.src = `/api/stream?path=${enc(item.path)}&t=${enc(S.token)}`;
+  // Start right away; the audio/video controls work even if the browser wants a second tap.
+  try { const p = el.play(); if (p && p.catch) p.catch(() => {}); } catch {}
+}
+function closePlayer(fromHistory) {
+  const pl = S.player;
+  if (!pl) return;
+  S.player = null;
+  try { pl.el.pause(); pl.el.removeAttribute('src'); pl.el.load(); } catch {}
+  $('playerStage').innerHTML = '';
+  $('playerOverlay').classList.add('hidden');
+  playerMsg('');
+  setKeepAwake(false);
+  if (!fromHistory && pl.pushed && history.state && history.state.t2d === 'player') {
+    try { history.back(); } catch {}
+  }
+}
+function playerDownload() {
+  if (S.player) downloadItem(S.player.item);
 }
 
 // ───────────────────────── Sheets & dialogs ─────────────────────────
@@ -969,6 +1056,10 @@ function bindEvents() {
   // Sheets / modal / busy
   $('sheetCancel').addEventListener('click', closeSheet);
   $('sheetOverlay').addEventListener('click', (ev) => { if (ev.target === $('sheetOverlay')) closeSheet(); });
+
+  // Media player
+  $('playerClose').addEventListener('click', () => closePlayer());
+  $('playerDownload').addEventListener('click', playerDownload);
   $('modalCancel').addEventListener('click', () => { if (S.dialog && !S.dialog.busy) closeDialog(null); });
   $('modalOk').addEventListener('click', dialogConfirm);
   $('modalOverlay').addEventListener('click', (ev) => { if (ev.target === $('modalOverlay') && S.dialog && !S.dialog.busy) closeDialog(null); });
@@ -1006,6 +1097,7 @@ function bindEvents() {
   // Back navigation / history
   window.addEventListener('popstate', (ev) => {
     closeSheet();
+    if (S.player) closePlayer(true); // back button pressed while the player was open
     const st = ev.state;
     if (st && st.t2d === 'folder') {
       S.view = 'files'; S.search = ''; S.searchResults = null; $('searchInput').value = ''; $('searchClear').classList.add('hidden'); $('searchInfo').classList.add('hidden');

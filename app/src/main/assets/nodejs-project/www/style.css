@@ -281,6 +281,20 @@ button.set-row:active { background: rgba(255, 255, 255, .04); }
 .busy { position: fixed; inset: 0; z-index: 100; background: rgba(3, 9, 16, .72); backdrop-filter: blur(4px); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 13px; font-size: 14px; font-weight: 600; color: #d9ebf8; }
 .busy .spinner { width: 34px; height: 34px; border-width: 3px; }
 
+/* ───────── Media player ───────── */
+.player { position: fixed; inset: 0; z-index: 80; display: flex; flex-direction: column; background: #030910; padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); animation: fadeIn .16s ease; }
+.player-bar { flex: none; display: flex; align-items: center; gap: 10px; padding: 10px 12px; }
+.player-title { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
+.player-title strong { font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.player-title span { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.player-stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; }
+.player-stage video { width: 100%; height: 100%; max-height: 100%; background: #000; outline: none; }
+.player-stage.audio { flex-direction: column; gap: 28px; padding: 12px 22px 38px; }
+.player-art { flex: none; width: 132px; height: 132px; border-radius: 38px; display: flex; align-items: center; justify-content: center; color: #f48cc4; background: radial-gradient(circle at 30% 25%, rgba(244, 114, 182, .28), rgba(42, 171, 238, .07)); border: 1px solid rgba(255, 255, 255, .07); box-shadow: 0 22px 50px rgba(0, 0, 0, .45); }
+.player-stage audio { width: 100%; max-width: 520px; }
+.player-msg { flex: none; margin: 0 20px 24px; padding: 12px 14px; border-radius: 14px; background: rgba(255, 97, 115, .1); border: 1px solid rgba(255, 97, 115, .25); color: #ffb1b9; font-size: 13.5px; line-height: 1.5; text-align: center; word-break: break-word; }
+.player-msg.info { background: rgba(42, 171, 238, .09); border-color: rgba(42, 171, 238, .2); color: #b8d9ee; }
+
 /* Tablet / wide */
 @media (min-width: 720px) {
   .scroll { padding-left: 28px; padding-right: 28px; }

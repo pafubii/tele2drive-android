@@ -183,9 +183,12 @@ const server = http.createServer(async (req, res) => {
       return json(res, e.status || (e.cancelled ? 499 : 500), { error: e.errorMessage || e.message || 'Upload failed' });
     }
   }
-  if (key === 'GET /api/download') {
+  // /api/download = file for DownloadManager (attachment); /api/stream = media stream for the in-app
+  // player (inline, Content-Type by extension). Both join/decrypt Telegram parts on the fly and
+  // support Range requests, so the player can start at once and seek. HEAD is allowed too.
+  if ((req.method === 'GET' || req.method === 'HEAD') && (url.pathname === '/api/download' || url.pathname === '/api/stream')) {
     if (!tokenOk(req, url)) return json(res, 401, { error: 'Unauthorized' });
-    try { await engine.streamFile(url.searchParams.get('path') || '/', req, res); }
+    try { await engine.streamFile(url.searchParams.get('path') || '/', req, res, { inline: url.pathname === '/api/stream' }); }
     catch (e) {
       if (res.headersSent) { try { res.destroy(); } catch {} return; }
       json(res, e.status || 500, { error: e.errorMessage || e.message || 'Download failed' });
