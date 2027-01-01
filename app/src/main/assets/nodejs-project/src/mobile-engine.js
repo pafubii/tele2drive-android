@@ -15,7 +15,7 @@ const cifra = require('./cifra');
 const { parseID3, parseFLAC, id3TotalSize, sniffImageMime, parseTrackName, lookupOnline } = require('./covers');
 
 const PART_SIZE = 1900 * 1024 * 1024; // same 1900 MiB part limit as src/webdav.js
-const VERSION = '1.2.2';
+const VERSION = '1.2.3';
 const COVER_MAX = 8 * 1024 * 1024; // largest cover image accepted (embedded or downloaded)
 const COVER_MISS_TTL = 7 * 24 * 3600 * 1000; // "no cover found" is remembered for a week
 const COVER_AUDIO_EXT = new Set(['mp3', 'm4a', 'm4b', 'aac', 'wav', 'flac', 'ogg', 'oga', 'opus', 'wma', 'aif', 'aiff']); // only songs have covers
@@ -77,9 +77,45 @@ function naturalCompare(a, b) {
   if (xa.length !== xb.length) return xa.length - xb.length;
   return ra < rb ? -1 : ra > rb ? 1 : 0;
 }
-/** Folder listing / search order: folders first, then songs and files in natural name order. */
+// Playlist order for songs, without needing numbers in the names. A name that starts with a track
+// number ("01 - Intro", "1. Intro", "CD1-03 Intro") keeps its track order, so numbered albums play
+// in the intended sequence. Everything else is ordered by song title: an "Artist - Title" prefix is
+// dropped, so unnumbered songs ("Daft Punk - Get Lucky.mp3") are alphabetical by what the song is
+// called, not by who made it. Numbered songs come before unnumbered ones in the same folder.
+const SONG_EXT = /^(mp3|m4a|m4b|aac|wav|flac|ogg|oga|opus|wma|aif|aiff|mid|midi)$/i;
+function isSongName(name) {
+  const m = /\.([a-z0-9]+)$/i.exec(String(name || ''));
+  return !!(m && SONG_EXT.test(m[1]));
+}
+/** { no, artist, title } for a song name: the track number when there is one, and the title. */
+function songKey(name) {
+  const base = String(name == null ? '' : name).replace(/\.[a-z0-9]{1,5}$/i, '');
+  let rest = base, no = null;
+  const m = /^(?:cd\s*\d{1,2}\s*[-_.]\s*)?(\d{1,3})\s*[-_.):]?\s+(.+)$/i.exec(base);
+  if (m) { no = Number(m[1]); rest = m[2]; }
+  // "Artist - Title" / "Artist - Album - Title": the last part is the title, a leading part the artist.
+  const parts = rest.split(/\s+[-\u2013\u2014]\s+/).map((t) => t.trim()).filter(Boolean);
+  const artist = parts.length >= 2 ? parts[0] : '';
+  const title = parts.length >= 2 ? parts[parts.length - 1] : rest;
+  return { no, artist, title };
+}
+/** Order of two songs (see the note above): track number first, then title, then artist. */
+function songCompare(a, b) {
+  const ka = songKey(a.name), kb = songKey(b.name);
+  if (ka.no != null || kb.no != null) {
+    if (ka.no != null && kb.no != null) {
+      if (ka.no !== kb.no) return ka.no - kb.no;
+    } else {
+      return ka.no != null ? -1 : 1; // numbered songs first
+    }
+  }
+  return naturalCompare(ka.title, kb.title) || naturalCompare(ka.artist, kb.artist) || naturalCompare(a.name, b.name);
+}
+/** Folder listing / search order: folders first, songs in playlist order, other files by name. */
 function listingOrder(a, b) {
-  return (a.type === b.type ? 0 : a.type === 'dir' ? -1 : 1) || naturalCompare(a.name, b.name);
+  if (a.type !== b.type) return a.type === 'dir' ? -1 : 1;
+  if (isSongName(a.name) && isSongName(b.name)) return songCompare(a, b);
+  return naturalCompare(a.name, b.name);
 }
 
 /**
@@ -1156,4 +1192,4 @@ class MobileEngine {
   }
 }
 
-module.exports = { MobileEngine, normalizaTelefone, PART_SIZE, streamMime, parseRange, naturalCompare };
+module.exports = { MobileEngine, normalizaTelefone, PART_SIZE, streamMime, parseRange, naturalCompare, songCompare, songKey };

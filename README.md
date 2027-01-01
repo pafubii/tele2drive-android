@@ -62,10 +62,14 @@ so uninstall the release build first (Android refuses to update an app with a di
   file's tags or its name (`Artist - Title.mp3`). Found covers are cached on the phone; when there is
   none the music-note icon stays.
 - **Songs play as a playlist** – opening a song plays the audio files of the open folder (or of the
-  search results) as a list, in natural track order: `02 - Song` comes before `10 - Song`, whatever
-  order the files were uploaded in. When a song finishes the next one starts by itself and the last
-  one stops instead of looping. The buttons under the progress bar go to the previous song (back to
-  the start of the current one first), play/pause, and the next song.
+  search results) as a list. Song names do **not** need track numbers: files are ordered by song
+  title, with an `Artist - ` prefix ignored (`Zz Top - Aardvark.mp3` is listed under *Aardvark*, next
+  to `Daft Punk - Get Lucky.mp3` under *Get Lucky*), so a plain folder of songs plays alphabetically
+  by title. Names that do start with a track number (`01 - Intro.mp3`, `1. Intro.mp3`,
+  `CD1-03 Intro.mp3`) keep their track order — handy for albums — and come before the unnumbered
+  songs of the same folder. When a song finishes the next one starts by itself and the last one stops
+  instead of looping. The buttons under the progress bar go to the previous song (back to the start of
+  the current one first), play/pause, and the next song.
 - **Background play** – the song keeps playing when you leave the app, switch to another app or lock
   the screen. A media notification shows the song, artist, album art and the previous / play-pause /
   next buttons; the lock screen and Bluetooth/headset controls work too. Closing the player (X or
@@ -110,10 +114,13 @@ Node.js 18.20.4 runtime (nodejs-mobile v18.20.4, libnode.so per ABI)
   ms)` through `PlaybackBus`. `MainActivity.onPause` does not pause the WebView while that service is
   active, so the running song and the automatic advance to the next track keep working off-screen.
   `T2D.stopPlayback` (called when the player closes) removes the notification and ends the service.
-- Song order is computed in plain JavaScript (`naturalCompare` in `src/mobile-engine.js` for the folder
-  listing and search, the same function in `www/app.js` for the playlist), not with
-  `localeCompare(…, { numeric: true })`: the V8 inside nodejs-mobile has no ICU data, so those options
-  are silently ignored on the phone and the order would differ from the desktop.
+- Song order is computed in plain JavaScript (`naturalCompare` and `songCompare` in
+  `src/mobile-engine.js` for the folder listing and search, the same functions in `www/app.js` for the
+  playlist), not with `localeCompare(…, { numeric: true })`: the V8 inside nodejs-mobile has no ICU
+  data, so those options are silently ignored on the phone and the order would differ from the
+  desktop. `songKey` reads a song name into `{ no, artist, title }` — a leading track number, and the
+  artist and title of an `Artist - Title` name — so ordering does not depend on numbering; folders
+  are always first, other file types keep their plain name order.
 - Playback uses the WebView's own `<video>` / `<audio>` element pointed at `/api/stream?path=…&t=…`.
   That endpoint sends `Accept-Ranges: bytes` and answers `Range` requests with `206 Partial Content`
   (or `416`), mapping the requested byte range onto the Telegram parts of the file and reading only
@@ -226,7 +233,8 @@ npm run test:ui               # terminal 2: drives it with Chrome DevTools, 23 c
   misses (`204`), `refresh=1`, a failing lookup, non-audio files never being looked up, the vault
   lock closing the endpoint, `src/covers.js` parsing/matching unit checks
   (`test/media-fixtures.js` builds the PNG / ID3 / FLAC files in memory), and the listing/search
-  order: folders first, then natural track order (`1`, `2`, `10`) ignoring case and accents.
+  order: folders first, natural numbers (`1`, `2`, `10`) ignoring case and accents, and the song
+  order without numbers (`Zz Top - Aardvark` before `Adele - Hello` because of the titles).
   A static check also scans
   the phone-side sources (`main.js`, `src/*.js`) for Unicode property escapes (`\p{…}`): the V8 build
   inside nodejs-mobile has no ICU data and fails to *compile* such a regex, which is a SyntaxError
@@ -247,12 +255,14 @@ npm run test:ui               # terminal 2: drives it with Chrome DevTools, 23 c
   button or the X closes the viewer and releases keep-awake. Album cover: the UI test server stubs
   the online lookup for one song name only, so the player shows the cover fetched from `/api/cover`
   (blob image over the music-note icon) for that song while `tone.wav` answers `204` and keeps the
-  music-note fallback. Playlist: three WAV songs uploaded out of order (`02`, `10`, `01`) are listed in
-  track order; opening the first one shows "1 of 5", plays it, and when the 0.4 s song ends the player
-  moves to `02 - Second.wav` on its own, with the `T2D.setPlayback` state following it; the next and
-  previous buttons, the play/pause button, and `window.T2DPlayer('pause'|'play'|'next'|'prev')` (the
-  notification controls) all steer the same player; the playlist runs through to the last song and
-  stops there; closing the player calls `T2D.stopPlayback`.
+  music-note fallback. Playlist: WAV songs uploaded out of order (`02`, `10`, `01`, plus the
+  unnumbered `Zz Top - Aardvark.wav`) are listed in playlist order — numbered tracks in track order,
+  the unnumbered song where its title belongs; opening the first one shows "1 of 6", plays it, and
+  when the 0.4 s song ends the player moves to `02 - Second.wav` on its own, with the
+  `T2D.setPlayback` state following it; the next and previous buttons, the play/pause button, and
+  `window.T2DPlayer('pause'|'play'|'next'|'prev')` (the notification controls) all steer the same
+  player; the playlist runs through to the last song and stops there; closing the player calls
+  `T2D.stopPlayback`.
 - Neither test runs the APK on a device. On-device behaviour of `libnode.so` start-up, the WebView file
   chooser, DownloadManager, notifications, real video/audio codecs in the phone's WebView, fullscreen
   video, touch zoom/swipe feel, real photo codecs, reachability of the cover catalogues and playback
@@ -318,6 +328,13 @@ docs/screenshots/                            README images
 
 ## Changes
 
+- **1.2.3** - songs no longer need track numbers to play in a sensible order. The folder listing and
+  the playlist now order songs by their title, ignoring an `Artist - ` prefix, so unnumbered files
+  (`Zz Top - Aardvark.mp3`, `Song.mp3`) play alphabetically by song title; names that do start with a
+  track number (`01 - Intro`, `1. Intro`, `CD1-03 Intro`) keep their track order and come first.
+  `songKey`/`songCompare` in `src/mobile-engine.js` (mirrored in `www/app.js`) do the work; other
+  file types keep their plain name order and folders stay first. Tests: 32 backend checks, 23 UI
+  checks.
 - **1.2.2** - background play, song order and continuous playback. The music player now builds a
   playlist from the audio files of the open folder (or search results) in natural track order
   (`02 - Song` before `10 - Song`, whatever order the files were uploaded in) and starts the next song

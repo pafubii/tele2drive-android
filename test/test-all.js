@@ -233,14 +233,28 @@ async function step(name, fn) {
     assert.strictEqual((await get('/api/search?q=o')).data.items.length, 0);
   });
 
-  await step('listing and search: folders first, songs in natural track order ("2" before "10", case and accents ignored)', async () => {
+  await step('listing and search: folders first, songs in playlist order ("2" before "10", case and accents ignored)', async () => {
     // Plain-JS comparator, so the phone's V8 (no ICU data, localeCompare options do nothing there) gives the same order.
-    const { naturalCompare } = require(path.join(PROJ, 'src', 'mobile-engine.js'));
+    const { naturalCompare, songCompare, songKey } = require(path.join(PROJ, 'src', 'mobile-engine.js'));
     assert.ok(naturalCompare('2 - Two.mp3', '10 - Ten.mp3') < 0, '"2" sorts before "10"');
     assert.ok(naturalCompare('track 10.mp3', 'Track 02.mp3') > 0, 'numbers compare as numbers inside names');
     assert.ok(naturalCompare('apple.mp3', 'Banana.mp3') < 0, 'case is ignored');
     assert.ok(naturalCompare('cafe.mp3', 'caf\u00e9.mp3') < 0 && naturalCompare('caf\u00e9.mp3', 'cote.mp3') < 0 && naturalCompare('cote.mp3', 'co\u0302te.mp3') < 0 && naturalCompare('co\u0302te.mp3', 'cotf.mp3') < 0, 'accents are folded before comparing (raw name breaks ties)');
     assert.strictEqual(naturalCompare('song.mp3', 'song.mp3'), 0);
+    // Song order does not need track numbers in the names: an "Artist - Title" name is ordered by
+    // its title, numbered names keep their track order and come first.
+    const bySong = (a, b) => songCompare({ name: a }, { name: b });
+    assert.deepStrictEqual(songKey('Zz Top - Aardvark.mp3'), { no: null, artist: 'Zz Top', title: 'Aardvark' });
+    assert.deepStrictEqual(songKey('Song Title.mp3'), { no: null, artist: '', title: 'Song Title' });
+    assert.deepStrictEqual(songKey('01 - Intro.mp3'), { no: 1, artist: '', title: 'Intro' });
+    assert.deepStrictEqual(songKey('1. Intro.mp3'), { no: 1, artist: '', title: 'Intro' });
+    assert.deepStrictEqual(songKey('07 - Daft Punk - Get Lucky.mp3'), { no: 7, artist: 'Daft Punk', title: 'Get Lucky' });
+    assert.deepStrictEqual(songKey('CD1-03 Song.mp3'), { no: 3, artist: '', title: 'Song' });
+    assert.deepStrictEqual(songKey('2024 summer.mp3'), { no: null, artist: '', title: '2024 summer' }, 'a year is not a track number');
+    assert.ok(bySong('Zz Top - Aardvark.mp3', 'Adele - Hello.mp3') < 0, 'unnumbered songs order by title, not by artist');
+    assert.ok(bySong('Zz Top - Aardvark.mp3', 'Daft Punk - Get Lucky.mp3') < 0 && bySong('Daft Punk - Get Lucky.mp3', 'tone.wav') < 0, 'plain names and "Artist - Title" names sort together by title');
+    assert.ok(bySong('05 - Five.mp3', '01 - One.mp3') > 0, 'numbered songs keep their track order');
+    assert.ok(bySong('09 - Bonus.mp3', 'Zebra.mp3') < 0, 'numbered songs come before unnumbered ones');
     assert.strictEqual((await post('/api/folder', { parent: '/', name: 'Music' })).status, 200);
     assert.strictEqual((await post('/api/folder', { parent: '/Music', name: 'Extras' })).status, 200);
     // uploaded out of order on purpose

@@ -536,13 +536,42 @@ function naturalCompare(a, b) {
   if (xa.length !== xb.length) return xa.length - xb.length;
   return ra < rb ? -1 : ra > rb ? 1 : 0;
 }
+// Playlist order, the same rule as the engine's (src/mobile-engine.js): a name with a track number
+// keeps its track order, everything else is alphabetical by song title ("Artist - Title" counted as
+// the title), so numbering a song is optional. Numbered songs come before unnumbered ones.
+const SONG_EXT = /^(mp3|m4a|m4b|aac|wav|flac|ogg|oga|opus|wma|aif|aiff|mid|midi)$/i;
+function isSongName(name) {
+  const m = /\.([a-z0-9]+)$/i.exec(String(name || ''));
+  return !!(m && SONG_EXT.test(m[1]));
+}
+function songKey(name) {
+  const base = String(name == null ? '' : name).replace(/\.[a-z0-9]{1,5}$/i, '');
+  let rest = base, no = null;
+  const m = /^(?:cd\s*\d{1,2}\s*[-_.]\s*)?(\d{1,3})\s*[-_.):]?\s+(.+)$/i.exec(base);
+  if (m) { no = Number(m[1]); rest = m[2]; }
+  const parts = rest.split(/\s+[-\u2013\u2014]\s+/).map((t) => t.trim()).filter(Boolean);
+  const artist = parts.length >= 2 ? parts[0] : '';
+  const title = parts.length >= 2 ? parts[parts.length - 1] : rest;
+  return { no, artist, title };
+}
+function songCompare(a, b) {
+  const ka = songKey(a.name), kb = songKey(b.name);
+  if (ka.no != null || kb.no != null) {
+    if (ka.no != null && kb.no != null) {
+      if (ka.no !== kb.no) return ka.no - kb.no;
+    } else {
+      return ka.no != null ? -1 : 1;
+    }
+  }
+  return naturalCompare(ka.title, kb.title) || naturalCompare(ka.artist, kb.artist) || naturalCompare(a.name, b.name);
+}
 /** The playlist for a song: every playable song of the open folder (or search results), in order. */
 function playerPlaylist(item) {
   if (!songSupported(item)) return [item];
   const src = (S.search.length >= 2 && S.searchResults) ? S.searchResults : ((S.listing && S.listing.items) || []);
   const songs = src.filter(songSupported);
   if (!songs.some((x) => x.path === item.path)) songs.push(item);
-  return songs.slice().sort((a, b) => naturalCompare(a.name, b.name));
+  return songs.slice().sort(songCompare);
 }
 function trackTitle(item) { return String(item && item.name || '').replace(/\.[a-z0-9]{1,5}$/i, '') || 'Tele2Drive'; }
 /**

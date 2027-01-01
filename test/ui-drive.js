@@ -43,6 +43,9 @@ fs.writeFileSync(path.join(tmpDir, 'Daft Punk - Get Lucky.wav'), makeWav(6, 8000
 fs.writeFileSync(path.join(tmpDir, '01 - First.wav'), makeWav(0.4, 8000, 480));
 fs.writeFileSync(path.join(tmpDir, '02 - Second.wav'), makeWav(3, 8000, 520));
 fs.writeFileSync(path.join(tmpDir, '10 - Tenth.wav'), makeWav(2.5, 8000, 600));
+// Unnumbered song in the "Artist - Title" form: it must be ordered by its title ("Aardvark", before
+// "Get Lucky" and "tone.wav"), so numbering is not needed for a sensible playlist.
+fs.writeFileSync(path.join(tmpDir, 'Zz Top - Aardvark.wav'), makeWav(2, 8000, 560));
 // Real, decodable pictures for the photo viewer (built in memory; see media-fixtures.js).
 const fx = require('./media-fixtures');
 fs.writeFileSync(path.join(tmpDir, '01-sunset.png'), fx.png(160, 120, [250, 140, 60]));
@@ -450,18 +453,19 @@ async function waitJson(url, timeout = 15000) {
     assert((await js(`window.T2D.calls.filter((c) => c.fn === 'stopPlayback').length >= 1`)), 'closing the player told the shell to stop background playback');
   });
 
-  await step('player: songs play as a playlist in track order, the next song starts by itself, and the notification controls drive the player', async () => {
+  await step('player: songs play as a playlist in order without needing numbers, the next song starts by itself, and the notification controls drive the player', async () => {
     const doc = await send('DOM.getDocument', { depth: 1 });
     const node = await send('DOM.querySelector', { nodeId: doc.root.nodeId, selector: '#fileInput' });
-    await send('DOM.setFileInputFiles', { nodeId: node.nodeId, files: [path.join(tmpDir, '02 - Second.wav'), path.join(tmpDir, '10 - Tenth.wav'), path.join(tmpDir, '01 - First.wav')] });
-    await waitFor(`(() => { const t = document.querySelector('#fileList').innerText; return t.includes('01 - First.wav') && t.includes('02 - Second.wav') && t.includes('10 - Tenth.wav'); })()`, 12000, 'songs uploaded');
+    await send('DOM.setFileInputFiles', { nodeId: node.nodeId, files: [path.join(tmpDir, '02 - Second.wav'), path.join(tmpDir, '10 - Tenth.wav'), path.join(tmpDir, 'Zz Top - Aardvark.wav'), path.join(tmpDir, '01 - First.wav')] });
+    await waitFor(`(() => { const t = document.querySelector('#fileList').innerText; return t.includes('01 - First.wav') && t.includes('02 - Second.wav') && t.includes('10 - Tenth.wav') && t.includes('Zz Top - Aardvark.wav'); })()`, 12000, 'songs uploaded');
     await waitFor(`!document.querySelector('#uploadMini') || document.querySelector('#uploadMini').classList.contains('hidden')`, 10000, 'upload finished');
     await sleep(400);
-    // Folder order: natural track order ("02" before "10"), whatever order they were uploaded in.
+    // Folder order: numbered songs in track order ("02" before "10"), then unnumbered ones by title —
+    // "Zz Top - Aardvark" is listed under "A", so the artist part does not decide the order.
     const listText = await text('#fileList');
-    const order = ['01 - First.wav', '02 - Second.wav', '10 - Tenth.wav', 'Daft Punk - Get Lucky.wav', 'tone.wav'];
+    const order = ['01 - First.wav', '02 - Second.wav', '10 - Tenth.wav', 'Zz Top - Aardvark.wav', 'Daft Punk - Get Lucky.wav', 'tone.wav'];
     const where = order.map((n) => listText.indexOf(n));
-    assert(where.every((p) => p >= 0) && where.every((p, i) => i === 0 || p > where[i - 1]), 'songs listed in track order: ' + JSON.stringify(where) + ' for ' + JSON.stringify(order));
+    assert(where.every((p) => p >= 0) && where.every((p, i) => i === 0 || p > where[i - 1]), 'songs listed in playlist order: ' + JSON.stringify(where) + ' for ' + JSON.stringify(order));
     await js(`window.T2D.calls = []`);
     await js(`[...document.querySelectorAll('#fileList .file-card')].find((e) => e.innerText.includes('01 - First.wav')).click()`);
     await waitFor(`!document.querySelector('#sheetOverlay').classList.contains('hidden')`, 3000, 'item sheet');
@@ -469,26 +473,26 @@ async function waitJson(url, timeout = 15000) {
     await waitFor(`!document.querySelector('#playerOverlay').classList.contains('hidden') && !!document.querySelector('#playerOverlay audio.player-el')`, 4000, 'player open');
     // Mute the (single) audio element so Chrome's autoplay policy never gets in the way of the automatic advance.
     const st = await js(`(() => { const a = document.querySelector('#playerOverlay audio.player-el'); a.muted = true; const q = (s) => document.querySelector(s); return { title: q('#playerName').textContent, sub: q('#playerSub').textContent, src: a.getAttribute('src'), buttons: q('.player-nav') ? q('.player-nav').querySelectorAll('button').length : 0, prevDisabled: q('.player-nav [data-skip="-1"]').disabled, nextDisabled: q('.player-nav [data-skip="1"]').disabled }; })()`);
-    assert(st.title === '01 - First.wav' && st.sub.startsWith('1 of 5'), 'first song of five: ' + JSON.stringify(st));
+    assert(st.title === '01 - First.wav' && st.sub.startsWith('1 of 6'), 'first song of six: ' + JSON.stringify(st));
     assert(st.src === '/api/stream?path=%2FDocs%2F01%20-%20First.wav&t=uitest', 'first stream url: ' + st.src);
     assert(st.buttons === 3 && st.prevDisabled === true && st.nextDisabled === false, 'previous disabled on the first song, next enabled: ' + JSON.stringify(st));
     await waitFor(`(() => { const a = document.querySelector('#playerOverlay audio.player-el'); return !a.paused && a.currentTime > 0.05; })()`, 8000, 'first song playing');
     await waitFor(`document.querySelector('.player-nav [data-toggle]').getAttribute('aria-label') === 'Pause'`, 3000, 'toggle offers Pause while playing');
     let pb = (await js(`window.T2D.calls`)).filter((c) => c.fn === 'setPlayback').map((c) => c.p);
     const first = pb[pb.length - 1];
-    assert(first && first.state === 'playing' && first.title === '01 - First' && first.artist === 'Tele2Drive \u00b7 1 of 5' && first.hasNext === true && first.hasPrev === false, 'native playback state for song 1: ' + JSON.stringify(first));
+    assert(first && first.state === 'playing' && first.title === '01 - First' && first.artist === 'Tele2Drive \u00b7 1 of 6' && first.hasNext === true && first.hasPrev === false, 'native playback state for song 1: ' + JSON.stringify(first));
     // "01 - First.wav" is 0.4 s long: when it ends the next song of the playlist starts by itself.
-    await waitFor(`document.querySelector('#playerName').textContent === '02 - Second.wav' && document.querySelector('#playerSub').textContent.startsWith('2 of 5')`, 12000, 'auto-play moved to the second song');
+    await waitFor(`document.querySelector('#playerName').textContent === '02 - Second.wav' && document.querySelector('#playerSub').textContent.startsWith('2 of 6')`, 12000, 'auto-play moved to the second song');
     await waitFor(`(() => { const a = document.querySelector('#playerOverlay audio.player-el'); return a.getAttribute('src') === '/api/stream?path=%2FDocs%2F02%20-%20Second.wav&t=uitest' && !a.paused && !a.ended && a.currentTime > 0.05; })()`, 6000, 'second song streaming and playing on its own');
     pb = (await js(`window.T2D.calls`)).filter((c) => c.fn === 'setPlayback').map((c) => c.p);
-    assert(pb.some((p) => p.state === 'playing' && p.title === '02 - Second' && p.artist === 'Tele2Drive \u00b7 2 of 5' && p.hasPrev === true && p.hasNext === true), 'notification follows the auto-played song: ' + JSON.stringify(pb.map((p) => p.title + '|' + p.state)));
-    // Next button -> "10 - Tenth.wav" (3 of 5) ...
+    assert(pb.some((p) => p.state === 'playing' && p.title === '02 - Second' && p.artist === 'Tele2Drive \u00b7 2 of 6' && p.hasPrev === true && p.hasNext === true), 'notification follows the auto-played song: ' + JSON.stringify(pb.map((p) => p.title + '|' + p.state)));
+    // Next button -> "10 - Tenth.wav" (3 of 6) ...
     await js(`document.querySelector('.player-nav [data-skip="1"]').click()`);
-    await waitFor(`document.querySelector('#playerName').textContent === '10 - Tenth.wav' && document.querySelector('#playerSub').textContent.startsWith('3 of 5') && document.querySelector('#playerOverlay audio.player-el').getAttribute('src').includes('10%20-%20Tenth.wav')`, 5000, 'next button moves to song 3');
+    await waitFor(`document.querySelector('#playerName').textContent === '10 - Tenth.wav' && document.querySelector('#playerSub').textContent.startsWith('3 of 6') && document.querySelector('#playerOverlay audio.player-el').getAttribute('src').includes('10%20-%20Tenth.wav')`, 5000, 'next button moves to song 3');
     // ... previous button (less than 3 s in) -> back to "02 - Second.wav"
     await sleep(250);
     await js(`document.querySelector('.player-nav [data-skip="-1"]').click()`);
-    await waitFor(`document.querySelector('#playerName').textContent === '02 - Second.wav' && document.querySelector('#playerSub').textContent.startsWith('2 of 5')`, 5000, 'previous button goes back to song 2');
+    await waitFor(`document.querySelector('#playerName').textContent === '02 - Second.wav' && document.querySelector('#playerSub').textContent.startsWith('2 of 6')`, 5000, 'previous button goes back to song 2');
     await waitFor(`(() => { const a = document.querySelector('#playerOverlay audio.player-el'); return !a.paused && a.currentTime > 0.02 && a.currentTime < 2.5; })()`, 5000, 'song 2 restarted from the beginning');
     // Play / pause button
     await js(`document.querySelector('.player-nav [data-toggle]').click()`);
@@ -506,10 +510,12 @@ async function waitJson(url, timeout = 15000) {
     await waitFor(`document.querySelector('#playerName').textContent === '10 - Tenth.wav'`, 4000, 'T2DPlayer next');
     await js(`window.T2DPlayer('prev', 0)`);
     await waitFor(`document.querySelector('#playerName').textContent === '02 - Second.wav' && !document.querySelector('#playerOverlay audio.player-el').paused`, 4000, 'T2DPlayer prev restarts song 2');
-    // Let the playlist run to the end: 02 - Second -> 10 - Tenth -> Daft Punk -> tone.wav, then it stops on the
-    // last song instead of starting over.
-    await waitFor(`document.querySelector('#playerName').textContent === 'Daft Punk - Get Lucky.wav' && document.querySelector('#playerSub').textContent.startsWith('4 of 5')`, 15000, 'auto-play reaches song 4');
-    await waitFor(`document.querySelector('#playerName').textContent === 'tone.wav' && document.querySelector('#playerSub').textContent.startsWith('5 of 5') && document.querySelector('.player-nav [data-skip="1"]').disabled`, 15000, 'auto-play reaches the last song (next disabled)');
+    // Let the playlist run to the end: 02 - Second -> 10 - Tenth -> Zz Top - Aardvark -> Daft Punk ->
+    // tone.wav, then it stops on the last song instead of starting over. The unnumbered song comes
+    // where its title ("Aardvark") belongs, between "Tenth" and "Get Lucky".
+    await waitFor(`document.querySelector('#playerName').textContent === 'Zz Top - Aardvark.wav' && document.querySelector('#playerSub').textContent.startsWith('4 of 6')`, 15000, 'auto-play reaches the unnumbered song 4');
+    await waitFor(`document.querySelector('#playerName').textContent === 'Daft Punk - Get Lucky.wav' && document.querySelector('#playerSub').textContent.startsWith('5 of 6')`, 15000, 'auto-play reaches song 5');
+    await waitFor(`document.querySelector('#playerName').textContent === 'tone.wav' && document.querySelector('#playerSub').textContent.startsWith('6 of 6') && document.querySelector('.player-nav [data-skip="1"]').disabled`, 15000, 'auto-play reaches the last song (next disabled)');
     await waitFor(`(() => { const a = document.querySelector('#playerOverlay audio.player-el'); return a.ended === true; })()`, 9000, 'last song ends');
     await sleep(900);
     const end = await js(`(() => { const a = document.querySelector('#playerOverlay audio.player-el'); const calls = window.T2D.calls.filter((c) => c.fn === 'setPlayback').map((c) => c.p); return { title: document.querySelector('#playerName').textContent, ended: a.ended, paused: a.paused, last: calls[calls.length - 1], toggle: document.querySelector('.player-nav [data-toggle]').getAttribute('aria-label') }; })()`);
@@ -662,9 +668,9 @@ async function waitJson(url, timeout = 15000) {
     await waitFor(`document.querySelector('#fileList').innerText.includes('Docs')`, 5000, 'root list');
     await sleep(300);
     await shot('10-home-files');
-    // 1 in the root + 10 in Docs: renamed.txt, tone.wav, clip.mp4, Daft Punk - Get Lucky.wav, 01 - First.wav,
-    // 02 - Second.wav, 10 - Tenth.wav, sunset.png, beach.png, broken.heic
-    assert((await text('#heroFiles')) === '11', 'hero files 11 (got ' + (await text('#heroFiles')) + ')');
+    // 1 in the root + 11 in Docs: renamed.txt, tone.wav, clip.mp4, Daft Punk - Get Lucky.wav, 01 - First.wav,
+    // 02 - Second.wav, 10 - Tenth.wav, Zz Top - Aardvark.wav, sunset.png, beach.png, broken.heic
+    assert((await text('#heroFiles')) === '12', 'hero files 12 (got ' + (await text('#heroFiles')) + ')');
     assert((await text('#heroFolders')) === '1', 'hero folders 1');
     assert((await text('#heroBytes')).endsWith('KB'), 'hero bytes KB: ' + (await text('#heroBytes')));
     console.log('     hero:', (await text('#heroBytes')), 'files', await text('#heroFiles'), 'folders', await text('#heroFolders'));
