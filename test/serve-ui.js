@@ -14,5 +14,14 @@ fs.rmSync(dataDir, { recursive: true, force: true });
 const PORT = 47995;
 const TOKEN = 'uitest';
 process.argv = ['node', 'main.js', '--data', dataDir, '--port', String(PORT), '--token', TOKEN];
-require(path.join(PROJ, 'main.js'));
+const { engine } = require(path.join(PROJ, 'main.js'));
+// Album-art lookups never touch the network in tests: the "online catalogue" is a tiny in-memory PNG.
+const fx = require('./media-fixtures');
+engine._coverLookup = async (want) => {
+  // One known song in the "catalogue"; anything else (e.g. tone.wav) has no cover.
+  if (/daft punk/i.test(want.artist || '') && /get lucky/i.test(want.title || '')) {
+    return { data: fx.png(96, 96, [244, 114, 182]), mime: 'image/png', source: 'itunes', artist: 'Daft Punk', title: 'Get Lucky', album: 'Random Access Memories' };
+  }
+  return null;
+};
 console.log('UI test server: http://127.0.0.1:' + PORT + '/?t=' + TOKEN);

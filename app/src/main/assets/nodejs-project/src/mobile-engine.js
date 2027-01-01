@@ -12,17 +12,25 @@ const { TelegramStorage, CHANNEL_MARK, ANON_MARK } = require('./telegram');
 const { Pastas } = require('./pastas');
 const { mesclarIndices, migrarCategorias, reconciliarMensagensPrincipal, nomeSeguro, PASTA_RAIZ } = require('./sync');
 const cifra = require('./cifra');
+const { parseID3, parseFLAC, id3TotalSize, sniffImageMime, parseTrackName, lookupOnline } = require('./covers');
 
 const PART_SIZE = 1900 * 1024 * 1024; // same 1900 MiB part limit as src/webdav.js
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
+const COVER_MAX = 8 * 1024 * 1024; // largest cover image accepted (embedded or downloaded)
+const COVER_MISS_TTL = 7 * 24 * 3600 * 1000; // "no cover found" is remembered for a week
+const COVER_AUDIO_EXT = new Set(['mp3', 'm4a', 'm4b', 'aac', 'wav', 'flac', 'ogg', 'oga', 'opus', 'wma', 'aif', 'aiff']); // only songs have covers
 const ENGINE_VERSION = '0.11.3';
 
 const comTempo = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('Telegram did not answer in time')), ms))]);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Content types for the in-app player (/api/stream). Anything not listed is served as
-// application/octet-stream; the player then reports that the format is not supported.
+// Content types for the in-app viewer (/api/stream): audio/video for the player and images for the
+// photo viewer. Anything not listed is served as application/octet-stream; the player then
+// reports that the format is not supported.
 const STREAM_MIME = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', jfif: 'image/jpeg', png: 'image/png', apng: 'image/apng', gif: 'image/gif',
+  webp: 'image/webp', bmp: 'image/bmp', svg: 'image/svg+xml', ico: 'image/x-icon', avif: 'image/avif',
+  heic: 'image/heic', heif: 'image/heif', tif: 'image/tiff', tiff: 'image/tiff',
   mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mkv: 'video/x-matroska', mov: 'video/quicktime',
   '3gp': 'video/3gpp', '3g2': 'video/3gpp2', ts: 'video/mp2t', m2ts: 'video/mp2t', mts: 'video/mp2t', ogv: 'video/ogg',
   avi: 'video/x-msvideo', wmv: 'video/x-ms-wmv', flv: 'video/x-flv', mpg: 'video/mpeg', mpeg: 'video/mpeg',
@@ -106,6 +114,8 @@ class MobileEngine {
     this._resumeTimer = null;
     this._qrCancel = null;
     this._emitBound = null;
+    this._coverLookup = lookupOnline; // online album-art lookup (replaced in tests, never called with the network there)
+    this._coverInflight = new Map();
 
     this.config = this._readConfig();
     this.index = new IndexStore(path.join(dataDir, 'indice.json'));
@@ -852,6 +862,9 @@ class MobileEngine {
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
     };
+    // Inline media/images are subresources; if a URL is ever opened as a page (e.g. an SVG), it
+    // must not be able to run script on this origin.
+    if (inline) headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
     const range = parseRange(req.headers.range, total);
     if (range && range.unsatisfiable) {
       res.writeHead(416, { ...headers, 'Content-Range': `bytes */${total}`, 'Content-Length': '0' });
@@ -895,6 +908,160 @@ class MobileEngine {
     }
   }
 
+  // ---------- album covers ----------
+  _coverPaths(p) {
+    const key = crypto.createHash('sha1').update(String(p)).digest('hex').slice(0, 24);
+    const dir = path.join(this.dataDir, 'covers');
+    return { dir, meta: path.join(dir, key + '.json'), img: path.join(dir, key + '.img') };
+  }
+
+  /** Reads up to n bytes from the start of a file (first non-empty Telegram part). */
+  async _readHead(parts, n) {
+    const out = []; let got = 0;
+    for (const part of parts || []) {
+      const size = Math.max(0, Number(part && part.size) || 0);
+      if (!size) continue;
+      const end = Math.min(n - got, size) - 1;
+      if (end < 0) break;
+      for await (const buf of this.tg.readRange(part, 0, end)) {
+        out.push(buf); got += buf.length;
+        if (got >= n) break;
+      }
+      if (got >= n) break;
+    }
+    return Buffer.concat(out).subarray(0, n);
+  }
+
+  _saveCover(paths, meta, data) {
+    try {
+      fs.mkdirSync(paths.dir, { recursive: true });
+      if (data) {
+        const tmp = paths.img + '.tmp';
+        fs.writeFileSync(tmp, data);
+        fs.renameSync(tmp, paths.img);
+      } else { try { fs.rmSync(paths.img, { force: true }); } catch {} }
+      const tmp = paths.meta + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(meta));
+      fs.renameSync(tmp, paths.meta);
+    } catch (e) { this._logLocal('Could not cache cover:', e.message); }
+  }
+
+  /**
+   * Finds cover art for an audio file:
+   *   1. the picture embedded in the file (ID3v2 APIC in MP3, PICTURE block in FLAC) — read straight
+   *      from the drive, so it works offline and with the encryption vault;
+   *   2. otherwise an online catalogue lookup by artist/title (iTunes Search, then Deezer) through
+   *      this._coverLookup.
+   * The outcome is cached in <dataDir>/covers and re-used until the file changes. Concurrent calls
+   * for the same path share one lookup. Returns { status: 'found', data, mime, source, ... } or
+   * { status: 'none' } for any file type (images and videos just have no cover).
+   */
+  async coverFor(p, opts = {}) {
+    const src = norm(p);
+    const node = this.index.get(src);
+    if (!node) throw Object.assign(new Error('File not found.'), { status: 404 });
+    if (node.type !== 'file') throw Object.assign(new Error('Not a file.'), { status: 400 });
+    if (!opts.refresh && this._coverInflight.has(src)) return this._coverInflight.get(src);
+    const job = this._coverForNode(src, node, opts).finally(() => { if (this._coverInflight.get(src) === job) this._coverInflight.delete(src); });
+    this._coverInflight.set(src, job);
+    return job;
+  }
+
+  async _coverForNode(src, node, opts) {
+    const name = baseOf(node.path);
+    const ext = (name.split('.').pop() || '').toLowerCase();
+    if (!COVER_AUDIO_EXT.has(ext)) return { status: 'none' }; // pictures, videos, documents: nothing to look up
+    const paths = this._coverPaths(src);
+    const stamp = `${node.size || 0}:${node.mtime || 0}`;
+    let meta = null;
+    try { meta = JSON.parse(fs.readFileSync(paths.meta, 'utf8')); } catch {}
+    if (!opts.refresh && meta && meta.stamp === stamp) {
+      if (meta.status === 'found') {
+        try { return { status: 'found', data: fs.readFileSync(paths.img), mime: meta.mime, source: meta.source, artist: meta.artist || '', title: meta.title || '', album: meta.album || '' }; } catch {}
+      } else if (meta.status === 'none' && Date.now() - (meta.at || 0) < COVER_MISS_TTL) {
+        return { status: 'none' };
+      }
+    }
+
+    let tags = null;
+    if (ext === 'mp3' || ext === 'flac') {
+      try {
+        const first = (node.parts || []).find((pt) => pt && pt.size > 0);
+        if (first) {
+          // Telegram chunks are 1 MiB; an ID3 tag with a big picture can be larger, so read again
+          // for the size the tag header declares.
+          let head = await this._readHead([first], Math.min(first.size, 1024 * 1024));
+          if (ext === 'mp3') {
+            const need = id3TotalSize(head);
+            if (need > head.length && need <= 16 * 1024 * 1024) head = await this._readHead([first], Math.min(first.size, need));
+            tags = parseID3(head);
+          } else tags = parseFLAC(head);
+        }
+      } catch (e) { this._logLocal('Cover: could not read tags of', name, '-', (e && (e.errorMessage || e.message)) || e); }
+    }
+    if (tags && tags.picture && tags.picture.data && tags.picture.data.length) {
+      const mime = sniffImageMime(tags.picture.data);
+      if (mime && tags.picture.data.length <= COVER_MAX) {
+        const out = { stamp, status: 'found', mime, source: 'embedded', artist: tags.artist || '', title: tags.title || '', album: tags.album || '', at: Date.now() };
+        this._saveCover(paths, out, tags.picture.data);
+        return { status: 'found', data: tags.picture.data, mime, source: 'embedded', artist: out.artist, title: out.title, album: out.album };
+      }
+    }
+
+    // No embedded picture: look the song up online. Tags give the best query; the file name is
+    // the fallback ("01 - Artist - Title.mp3").
+    const guess = parseTrackName(name);
+    const want = {
+      artist: (tags && tags.artist) || guess.artist,
+      title: (tags && tags.title) || guess.title,
+      album: (tags && tags.album) || guess.album,
+    };
+    let found = null;
+    if (typeof this._coverLookup === 'function' && (want.artist || want.title)) {
+      try { found = await this._coverLookup(want); } catch (e) { this._logLocal('Cover lookup failed for', name, '-', (e && e.message) || e); }
+    }
+    const data = found && found.data;
+    const mime = data && data.length && data.length <= COVER_MAX ? sniffImageMime(data) : '';
+    if (mime) {
+      const out = { stamp, status: 'found', mime, source: found.source || 'online', artist: found.artist || want.artist, title: found.title || want.title, album: found.album || want.album, at: Date.now() };
+      this._saveCover(paths, out, data);
+      this._logLocal(`Cover found for ${name} (${out.source}).`);
+      return { status: 'found', data, mime, source: out.source, artist: out.artist, title: out.title, album: out.album };
+    }
+    this._saveCover(paths, { stamp, status: 'none', at: Date.now() }, null);
+    return { status: 'none' };
+  }
+
+  /**
+   * HTTP handler for GET/HEAD /api/cover?path=…: 200 with the cover image, 204 when the song has no
+   * cover (or the file is not audio), plus the same 401/403/404 rules as the file stream.
+   */
+  async coverFile(p, req, res, opts = {}) {
+    this._ensureConnected();
+    const src = norm(p);
+    const node = this.index.get(src);
+    if (!node) throw Object.assign(new Error('File not found.'), { status: 404 });
+    if (node.type !== 'file') throw Object.assign(new Error('Not a file.'), { status: 400 });
+    const needKey = (node.parts || []).some((pt) => pt && pt.cx);
+    if (needKey && !(this.tg && this.tg.chave)) throw Object.assign(new Error('This file is encrypted. Unlock encryption in Settings first.'), { status: 403 });
+    if (this._vaultLocked() && !needKey) throw Object.assign(new Error('Encryption is locked. Unlock it in Settings first.'), { status: 403 });
+    const cover = await this.coverFor(src, opts);
+    const base = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+    if (cover.status !== 'found') {
+      res.writeHead(204, { ...base, 'X-Cover': 'none' });
+      res.end();
+      return;
+    }
+    res.writeHead(200, {
+      ...base,
+      'Content-Type': cover.mime,
+      'Content-Length': String(cover.data.length),
+      'Content-Disposition': 'inline',
+      'X-Cover': `${String(cover.source || 'online').replace(/[^a-z0-9-]/gi, '')}; artist="${encodeURIComponent(cover.artist || '')}"; title="${encodeURIComponent(cover.title || '')}"; album="${encodeURIComponent(cover.album || '')}"`,
+    });
+    if (req.method === 'HEAD') res.end(); else res.end(cover.data);
+  }
+
   // ---------- logout / shutdown ----------
   async logout() {
     this.cancelQr();
@@ -910,6 +1077,7 @@ class MobileEngine {
     if (this.tg) this.tg.chave = null;
     try { fs.rmSync(path.join(this.dataDir, 'indice.json'), { force: true }); } catch {}
     try { fs.rmSync(this._arqBase(), { force: true }); } catch {}
+    try { fs.rmSync(path.join(this.dataDir, 'covers'), { recursive: true, force: true }); } catch {} // album art belongs to this account's library
     this.index._reset();
     this.user = null; this.locked = false; this.qr = null; this.status = 'disconnected'; this.offline = false;
     this.lastError = '';

@@ -57,7 +57,7 @@ const S = {
   authTab: 'phone', authErr: '', authKey: '', phoneForm: false, forceKeyForm: false,
   lastStatus: '', prevLocked: null, transferTick: 0,
   uploadQueue: [], uploadRunning: false, uploadJobSeq: 0,
-  dialog: null, sheetOpen: false, modalOpen: false, player: null,
+  dialog: null, sheetOpen: false, modalOpen: false, player: null, photo: null,
   settingsSig: '', toastTimer: null, pollFails: 0, connectedAt: 0,
 };
 const enc = encodeURIComponent;
@@ -145,6 +145,10 @@ function initIcons() {
   $('modalIcon').innerHTML = ic('info', 28);
   $('playerClose').innerHTML = ic('x', 22);
   $('playerDownload').innerHTML = ic('download', 21);
+  $('photoClose').innerHTML = ic('x', 22);
+  $('photoDownload').innerHTML = ic('download', 21);
+  $('photoPrev').innerHTML = ic('chevronLeft', 24);
+  $('photoNext').innerHTML = ic('chevronRight', 24);
   document.querySelectorAll('.nav-ic').forEach((el) => { el.innerHTML = ic(el.dataset.ic, 23); });
   document.querySelectorAll('.eye[data-eye]').forEach((b) => { b.innerHTML = ic('eye', 20); });
 }
@@ -316,6 +320,7 @@ function handleState(st) {
     updateUploadMini();
   } else {
     closePlayer(true);
+    closePhoto(true);
     showAuthScreen();
   }
 }
@@ -324,7 +329,7 @@ function renderLock() {
   $('lockGate').classList.toggle('hidden', !locked);
   $('filesArea').classList.toggle('hidden', locked);
   $('fab').classList.toggle('hidden', locked || S.view !== 'files');
-  if (locked) { $('lockGate').classList.remove('hidden'); closeSheet(); closePlayer(true); }
+  if (locked) { $('lockGate').classList.remove('hidden'); closeSheet(); closePlayer(true); closePhoto(true); }
 }
 
 // ───────────────────────── File browser ─────────────────────────
@@ -452,6 +457,7 @@ function openItemSheet(item) {
   if (isDir) items.push({ icon: 'folder', label: 'Open folder', sub: item.path, onClick: () => navigate(item.path) });
   else {
     if (playerSupported(item)) items.push({ icon: 'play', label: kind === 'video' ? 'Play video' : 'Play audio', sub: 'Streams from Telegram — no full download first', onClick: () => openPlayer(item) });
+    if (photoSupported(item)) items.push({ icon: 'image', label: 'View photo', sub: 'Opens in the viewer — streams from Telegram, nothing saved first', onClick: () => openPhoto(item) });
     items.push({ icon: 'download', label: 'Download', sub: item.empty ? 'Empty file' : 'Save to your Downloads folder and open it', onClick: () => downloadItem(item) });
   }
   items.push({ icon: 'edit', label: 'Rename', sub: 'Only the index changes — nothing is re-uploaded', onClick: () => promptRename(item) });
@@ -493,6 +499,7 @@ function openPlayer(item) {
   closeSheet();
   if (!playerSupported(item)) return;
   if (!S.state || S.state.locked) { toast('Unlock encryption first.', true); return; }
+  closePhoto(true);
   closePlayer(true);
   const kind = kindOf(item.name);
   const stage = $('playerStage');
@@ -501,10 +508,12 @@ function openPlayer(item) {
   $('playerName').textContent = item.name;
   $('playerSub').textContent = `${formatBytes(item.size)} · streaming from Telegram${item.encrypted ? ' · decrypted on the fly' : ''}`;
   let el;
+  let cover = null;
   if (kind === 'audio') {
     const art = document.createElement('div');
     art.className = 'player-art'; art.innerHTML = ic('music', 64, 1.6);
     stage.appendChild(art);
+    cover = art;
     el = document.createElement('audio');
     el.controls = true; el.preload = 'metadata';
   } else {
@@ -521,7 +530,7 @@ function openPlayer(item) {
   el.addEventListener('playing', () => { if (mine()) playerMsg(''); });
   el.addEventListener('waiting', () => { if (mine() && !el.error) playerMsg('Buffering from Telegram…', true); });
   el.addEventListener('error', () => { if (mine()) playerMsg(mediaErrorText(el.error ? el.error.code : 0, kind)); });
-  S.player = { item, el, kind, pushed: false };
+  S.player = { item, el, kind, pushed: false, coverDone: true, coverUrl: '' };
   stage.appendChild(el);
   $('playerOverlay').classList.remove('hidden');
   playerMsg('Opening from Telegram…', true);
@@ -532,11 +541,13 @@ function openPlayer(item) {
   el.src = `/api/stream?path=${enc(item.path)}&t=${enc(S.token)}`;
   // Start right away; the audio/video controls work even if the browser wants a second tap.
   try { const p = el.play(); if (p && p.catch) p.catch(() => {}); } catch {}
+  if (cover) startCoverLookup(item, cover);
 }
 function closePlayer(fromHistory) {
   const pl = S.player;
   if (!pl) return;
   S.player = null;
+  cancelCoverLookup(pl);
   try { pl.el.pause(); pl.el.removeAttribute('src'); pl.el.load(); } catch {}
   $('playerStage').innerHTML = '';
   $('playerOverlay').classList.add('hidden');
@@ -548,6 +559,270 @@ function closePlayer(fromHistory) {
 }
 function playerDownload() {
   if (S.player) downloadItem(S.player.item);
+}
+// Album art: /api/cover returns a picture embedded in the song or one found by looking the song up
+// online (the engine caches it on the phone). The music-note icon stays until a cover arrives, and
+// remains when there is none.
+function cancelCoverLookup(pl) {
+  if (!pl) return;
+  pl.coverDone = true;
+  if (pl.coverUrl) { try { URL.revokeObjectURL(pl.coverUrl); } catch {} pl.coverUrl = ''; }
+}
+function startCoverLookup(item, art) {
+  const pl = S.player;
+  if (!pl || !art) return;
+  pl.coverDone = false;
+  fetch(`/api/cover?path=${enc(item.path)}&t=${enc(S.token)}`, { cache: 'no-store' })
+    .then((res) => (res.ok && res.status !== 204 ? res.blob() : null))
+    .then((blob) => {
+      if (!blob || !blob.size || !/^image\//.test(blob.type) || pl.coverDone || S.player !== pl) return;
+      const url = URL.createObjectURL(blob);
+      pl.coverUrl = url;
+      const img = document.createElement('img');
+      img.className = 'player-cover'; img.alt = ''; img.decoding = 'async';
+      img.addEventListener('load', () => {
+        if (pl.coverDone || S.player !== pl) { try { URL.revokeObjectURL(url); } catch {} return; }
+        art.classList.add('has-cover');
+      });
+      img.src = url;
+      art.appendChild(img);
+    })
+    .catch(() => {});
+}
+
+// ───────────────────────── Photo viewer (images streamed from Telegram) ─────────────────────────
+// Pictures open full-screen from their /api/stream URL (the same Range-capable endpoint as the
+// player, with an image Content-Type), so the photo is on screen as soon as its first bytes
+// arrive instead of being downloaded to the phone first. Swipe, the arrow buttons or the keyboard
+// move through the images of the current folder; pinch or double-tap zooms, drag pans when zoomed;
+// the back button closes the viewer.
+const PH_MAX_SCALE = 6;
+const G = { pointers: new Map(), s: 1, x: 0, y: 0, start: null, pinch: null, lastTap: 0 };
+
+function photoSupported(item) { return !!(item && item.type === 'file' && !item.empty && kindOf(item.name) === 'image'); }
+function photoMsg(text, isInfo) {
+  const el = $('photoMsg');
+  el.textContent = text || '';
+  el.className = 'player-msg' + (isInfo ? ' info' : '') + (text ? '' : ' hidden');
+}
+function photoSrc(item) { return `/api/stream?path=${enc(item.path)}&t=${enc(S.token)}`; }
+function photoList(item) {
+  // the images of what is on screen right now: the open folder, or the search results
+  const src = (S.search.length >= 2 && S.searchResults) ? S.searchResults : ((S.listing && S.listing.items) || []);
+  const imgs = src.filter((x) => photoSupported(x));
+  if (!imgs.some((x) => x.path === item.path)) imgs.unshift(item);
+  return imgs;
+}
+function applyPhotoTransform(animate) {
+  const img = $('photoImg');
+  img.style.transition = animate === false ? 'none' : '';
+  img.style.transform = `translate3d(${G.x}px, ${G.y}px, 0) scale(${G.s})`;
+  $('photoStage').classList.toggle('zoomed', G.s > 1.01);
+}
+function clampPan() {
+  // keep the zoomed picture covering the viewer: no empty gaps at the edges
+  const img = $('photoImg'), stage = $('photoStage');
+  const maxX = Math.max(0, (img.clientWidth * G.s - stage.clientWidth) / 2);
+  const maxY = Math.max(0, (img.clientHeight * G.s - stage.clientHeight) / 2);
+  G.x = Math.max(-maxX, Math.min(maxX, G.x));
+  G.y = Math.max(-maxY, Math.min(maxY, G.y));
+}
+function photoZoomReset(animate) { G.s = 1; G.x = 0; G.y = 0; applyPhotoTransform(animate); }
+function photoZoomTo(s, px, py) {
+  // zoom around a point given relative to the centre of the stage, so the spot under the fingers stays put
+  const k = s / G.s;
+  G.x = px - (px - G.x) * k;
+  G.y = py - (py - G.y) * k;
+  G.s = s;
+  clampPan();
+  applyPhotoTransform(true);
+}
+function stagePoint(clientX, clientY) {
+  const r = $('photoStage').getBoundingClientRect();
+  return { x: clientX - (r.left + r.width / 2), y: clientY - (r.top + r.height / 2) };
+}
+function updatePhotoSub() {
+  const ph = S.photo; if (!ph) return;
+  const item = ph.list[ph.index];
+  const bits = [];
+  if (ph.list.length > 1) bits.push(`${ph.index + 1} of ${ph.list.length}`);
+  bits.push(formatBytes(item.size));
+  if (ph.dims && ph.dims.index === ph.index) bits.push(`${ph.dims.w} × ${ph.dims.h}`);
+  if (item.encrypted) bits.push('decrypted on the fly');
+  $('photoSub').textContent = bits.join(' · ');
+}
+function showPhoto(index, opening) {
+  const ph = S.photo; if (!ph || !ph.list.length) return;
+  const n = ph.list.length;
+  const idx = ((index % n) + n) % n;
+  const item = ph.list[idx];
+  ph.index = idx;
+  G.pointers.clear(); G.start = null; G.pinch = null; G.lastTap = 0;
+  G.s = 1; G.x = 0; G.y = 0;
+  $('photoStage').classList.remove('dragging', 'zoomed');
+  const img = $('photoImg');
+  img.classList.remove('ready');
+  img.style.transform = '';
+  img.alt = item.name;
+  $('photoName').textContent = item.name;
+  updatePhotoSub();
+  const many = n > 1;
+  $('photoPrev').classList.toggle('hidden', !many);
+  $('photoNext').classList.toggle('hidden', !many);
+  photoMsg(opening ? 'Opening from Telegram…' : '', true);
+  img.src = photoSrc(item);
+}
+function stepPhoto(delta) {
+  const ph = S.photo; if (!ph || ph.list.length < 2) return;
+  showPhoto(ph.index + delta);
+}
+function photoLoaded() {
+  const ph = S.photo; if (!ph) return;
+  const img = $('photoImg');
+  img.classList.add('ready');
+  photoMsg('');
+  if (img.naturalWidth && img.naturalHeight) ph.dims = { index: ph.index, w: img.naturalWidth, h: img.naturalHeight };
+  updatePhotoSub();
+}
+function photoFailed() {
+  const ph = S.photo; if (!ph) return;
+  const item = ph.list[ph.index];
+  $('photoImg').classList.remove('ready');
+  const ext = (String(item.name).split('.').pop() || '').toUpperCase();
+  photoMsg(`This ${ext || 'image'} file can't be shown here — the phone's built-in viewer has no decoder for it. Use the download button above to save it and open it in another app.`);
+}
+function openPhoto(item) {
+  closeSheet();
+  if (!photoSupported(item)) return;
+  if (!S.state || S.state.locked) { toast('Unlock encryption first.', true); return; }
+  closePlayer(true);
+  if (S.photo) {
+    // already open (e.g. the previous/next buttons raced with a tap): just move to the photo
+    let i = S.photo.list.findIndex((x) => x.path === item.path);
+    if (i < 0) { S.photo.list = photoList(item); i = S.photo.list.findIndex((x) => x.path === item.path); }
+    showPhoto(i);
+    return;
+  }
+  const list = photoList(item);
+  S.photo = { list, index: Math.max(0, list.findIndex((x) => x.path === item.path)), pushed: false, dims: null };
+  $('photoOverlay').classList.remove('hidden');
+  // remembered in history so the phone's back button closes the viewer instead of leaving the folder
+  history.pushState({ t2d: 'photo' }, '', location.href);
+  S.photo.pushed = true;
+  setKeepAwake(true);
+  showPhoto(S.photo.index, true);
+}
+function closePhoto(fromHistory) {
+  const ph = S.photo;
+  if (!ph) return;
+  S.photo = null;
+  G.pointers.clear(); G.start = null; G.pinch = null;
+  const img = $('photoImg');
+  try { img.classList.remove('ready'); img.removeAttribute('src'); img.style.transform = ''; img.alt = ''; } catch {}
+  $('photoStage').classList.remove('dragging', 'zoomed');
+  $('photoOverlay').classList.add('hidden');
+  photoMsg('');
+  if (!S.player) setKeepAwake(false);
+  if (!fromHistory && ph.pushed && history.state && history.state.t2d === 'photo') { try { history.back(); } catch {} }
+}
+function photoDownload() {
+  if (S.photo) downloadItem(S.photo.list[S.photo.index]);
+}
+
+// Gestures: one finger drags (pans a zoomed picture, or pulls the picture aside to swipe to the
+// next/previous one), two fingers pinch-zoom and pan together, a double tap zooms in/out.
+function photoPinchState() {
+  const pts = Array.from(G.pointers.values());
+  const a = pts[0], b = pts[1];
+  return { d: Math.max(10, Math.hypot(a.x - b.x, a.y - b.y)), mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 };
+}
+function photoPointerDown(ev) {
+  if (!S.photo || ev.target.closest('.photo-nav')) return;
+  if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+  try { $('photoStage').setPointerCapture(ev.pointerId); } catch {}
+  G.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+  if (G.pointers.size === 1) {
+    G.start = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, px: G.x, py: G.y, t: Date.now(), moved: false };
+    G.pinch = null;
+  } else if (G.pointers.size === 2) {
+    const p = photoPinchState();
+    G.pinch = { d: p.d, s: G.s, x: G.x, y: G.y, m: stagePoint(p.mx, p.my) };
+    G.start = null;
+  }
+}
+function photoPointerMove(ev) {
+  if (!S.photo || !G.pointers.has(ev.pointerId)) return;
+  G.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+  const img = $('photoImg'), ready = img.classList.contains('ready');
+  const stage = $('photoStage');
+  if (G.pointers.size >= 2 && G.pinch) {
+    const p = photoPinchState();
+    if (!ready) return; // nothing on screen to zoom yet
+    const s = Math.max(1, Math.min(PH_MAX_SCALE, G.pinch.s * (p.d / G.pinch.d)));
+    const mid0 = G.pinch.m, mid = stagePoint(p.mx, p.my);
+    // zoom around the fingers and follow the midpoint, so both the picture and the spot under the fingers track them
+    const k = s / G.pinch.s;
+    G.s = s;
+    G.x = mid.x - (mid0.x - G.pinch.x) * k;
+    G.y = mid.y - (mid0.y - G.pinch.y) * k;
+    clampPan();
+    applyPhotoTransform(false);
+    stage.classList.add('dragging');
+    return;
+  }
+  const st = G.start;
+  if (!st || st.id !== ev.pointerId) return;
+  const dx = ev.clientX - st.x, dy = ev.clientY - st.y;
+  if (!st.moved && Math.hypot(dx, dy) > 6) st.moved = true;
+  if (!st.moved || !ready) return; // a drag still counts as a swipe even when the picture failed to load
+  if (G.s > 1.01) {
+    G.x = st.px + dx; G.y = st.py + dy;
+    clampPan();
+    applyPhotoTransform(false);
+    stage.classList.add('dragging');
+  } else if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 4) {
+    // pull the picture sideways (a little resistance) — let go past the threshold to change photo
+    G.x = dx * 0.85;
+    img.style.transition = 'none';
+    img.style.transform = `translate3d(${G.x}px, 0, 0) scale(1)`;
+    stage.classList.toggle('swiping', true);
+  }
+}
+function photoPointerUp(ev) {
+  if (!S.photo) return;
+  const had = G.pointers.has(ev.pointerId);
+  G.pointers.delete(ev.pointerId);
+  const stage = $('photoStage');
+  if (G.pointers.size >= 1) {
+    // pinch over (one finger lifted): keep panning from where that finger is now, without a jump
+    const rest = Array.from(G.pointers.entries())[0];
+    G.pinch = null;
+    G.start = { id: rest[0], x: rest[1].x, y: rest[1].y, px: G.x, py: G.y, t: Date.now(), moved: true };
+    if (G.s <= 1.01) { G.s = 1; G.x = 0; G.y = 0; applyPhotoTransform(true); }
+    return;
+  }
+  const st = G.start;
+  G.start = null; G.pinch = null;
+  stage.classList.remove('dragging');
+  if (!had || !st) return;
+  if (st.moved) {
+    if (G.s <= 1.01) {
+      const dx = ev.clientX - st.x;
+      stage.classList.remove('swiping');
+      if (Math.abs(dx) >= Math.min(70, stage.clientWidth * 0.18)) { G.x = 0; stepPhoto(dx < 0 ? 1 : -1); return; }
+      photoZoomReset(true);
+    }
+    return;
+  }
+  if (ev.type === 'pointercancel' || G.pointers.size) return;
+  if (!$('photoImg').classList.contains('ready')) return; // nothing on screen to zoom
+  // a tap: two taps close together toggle zoom around the tapped spot
+  const now = Date.now();
+  if (now - G.lastTap < 320) {
+    G.lastTap = 0;
+    if (G.s > 1.01) photoZoomReset(true);
+    else { const p = stagePoint(ev.clientX, ev.clientY); photoZoomTo(Math.max(2, Math.min(2.6, PH_MAX_SCALE)), p.x, p.y); }
+  } else G.lastTap = now;
 }
 
 // ───────────────────────── Sheets & dialogs ─────────────────────────
@@ -1060,6 +1335,25 @@ function bindEvents() {
   // Media player
   $('playerClose').addEventListener('click', () => closePlayer());
   $('playerDownload').addEventListener('click', playerDownload);
+
+  // Photo viewer
+  $('photoClose').addEventListener('click', () => closePhoto());
+  $('photoDownload').addEventListener('click', photoDownload);
+  $('photoPrev').addEventListener('click', () => stepPhoto(-1));
+  $('photoNext').addEventListener('click', () => stepPhoto(1));
+  $('photoImg').addEventListener('load', photoLoaded);
+  $('photoImg').addEventListener('error', () => { if (S.photo) photoFailed(); });
+  const stage = $('photoStage');
+  stage.addEventListener('pointerdown', photoPointerDown);
+  stage.addEventListener('pointermove', photoPointerMove);
+  stage.addEventListener('pointerup', photoPointerUp);
+  stage.addEventListener('pointercancel', photoPointerUp);
+  window.addEventListener('keydown', (ev) => {
+    if (!S.photo) return;
+    if (ev.key === 'Escape') closePhoto();
+    else if (ev.key === 'ArrowLeft') stepPhoto(-1);
+    else if (ev.key === 'ArrowRight') stepPhoto(1);
+  });
   $('modalCancel').addEventListener('click', () => { if (S.dialog && !S.dialog.busy) closeDialog(null); });
   $('modalOk').addEventListener('click', dialogConfirm);
   $('modalOverlay').addEventListener('click', (ev) => { if (ev.target === $('modalOverlay') && S.dialog && !S.dialog.busy) closeDialog(null); });
@@ -1098,6 +1392,7 @@ function bindEvents() {
   window.addEventListener('popstate', (ev) => {
     closeSheet();
     if (S.player) closePlayer(true); // back button pressed while the player was open
+    if (S.photo) closePhoto(true); // ... or while a photo was open
     const st = ev.state;
     if (st && st.t2d === 'folder') {
       S.view = 'files'; S.search = ''; S.searchResults = null; $('searchInput').value = ''; $('searchClear').classList.add('hidden'); $('searchInfo').classList.add('hidden');

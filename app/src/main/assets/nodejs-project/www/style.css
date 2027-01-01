@@ -294,6 +294,22 @@ button.set-row:active { background: rgba(255, 255, 255, .04); }
 .player-stage audio { width: 100%; max-width: 520px; }
 .player-msg { flex: none; margin: 0 20px 24px; padding: 12px 14px; border-radius: 14px; background: rgba(255, 97, 115, .1); border: 1px solid rgba(255, 97, 115, .25); color: #ffb1b9; font-size: 13.5px; line-height: 1.5; text-align: center; word-break: break-word; }
 .player-msg.info { background: rgba(42, 171, 238, .09); border-color: rgba(42, 171, 238, .2); color: #b8d9ee; }
+.player-art { position: relative; overflow: hidden; }
+.player-art .player-cover { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity .25s ease; pointer-events: none; }
+.player-art.has-cover .player-cover { opacity: 1; }
+.player-art.has-cover { color: transparent; }
+
+/* ───────── Photo viewer ───────── */
+.photo { position: fixed; inset: 0; z-index: 85; display: flex; flex-direction: column; background: #03060b; padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); animation: fadeIn .16s ease; }
+.photo-stage { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; display: flex; align-items: center; justify-content: center; }
+.photo-img { display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; transform-origin: center center; will-change: transform; transition: transform .18s ease, opacity .2s ease; opacity: 0; pointer-events: none; -webkit-user-drag: none; }
+.photo-img.ready { opacity: 1; }
+.photo-stage.dragging .photo-img { transition: none; }
+.photo-nav { position: absolute; top: 50%; transform: translateY(-50%); width: 42px; height: 62px; border-radius: 15px; display: flex; align-items: center; justify-content: center; color: #e3effa; background: rgba(8, 19, 32, .6); border: 1px solid var(--line); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); transition: opacity .15s; }
+.photo-nav.prev { left: 8px; }
+.photo-nav.next { right: 8px; }
+.photo-nav:active { background: rgba(42, 171, 238, .3); }
+.photo-stage.zoomed .photo-nav { opacity: 0; pointer-events: none; }
 
 /* Tablet / wide */
 @media (min-width: 720px) {

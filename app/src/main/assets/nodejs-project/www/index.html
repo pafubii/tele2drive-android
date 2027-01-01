@@ -180,6 +180,21 @@
   <p id="playerMsg" class="player-msg hidden" role="status"></p>
 </div>
 
+<!-- Photo viewer (images streamed from Telegram) -->
+<div id="photoOverlay" class="photo hidden" role="dialog" aria-modal="true" aria-label="Photo viewer">
+  <header class="player-bar">
+    <button id="photoClose" class="icon-btn" aria-label="Close photo viewer"></button>
+    <div class="player-title"><strong id="photoName"></strong><span id="photoSub"></span></div>
+    <button id="photoDownload" class="icon-btn" aria-label="Download photo"></button>
+  </header>
+  <div id="photoStage" class="photo-stage">
+    <img id="photoImg" class="photo-img" alt="" draggable="false">
+    <button id="photoPrev" class="photo-nav prev" aria-label="Previous photo"></button>
+    <button id="photoNext" class="photo-nav next" aria-label="Next photo"></button>
+  </div>
+  <p id="photoMsg" class="player-msg hidden" role="status"></p>
+</div>
+
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 <div id="busyOverlay" class="busy hidden"><span class="spinner"></span><span id="busyText">Working…</span></div>
 

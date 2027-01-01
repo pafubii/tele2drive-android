@@ -27,8 +27,8 @@ android {
         applicationId 'com.freecode.tele2drive'
         minSdk 26
         targetSdk 34
-        versionCode 3
-        versionName '1.1.0'
+        versionCode 4
+        versionName '1.2.0'
 
         ndk {
             // Same ABIs as the nodejs-mobile v18.20.4 distribution (no 32-bit x86 -> no emulators without arm translation).

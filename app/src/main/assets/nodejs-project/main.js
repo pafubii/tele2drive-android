@@ -195,6 +195,16 @@ const server = http.createServer(async (req, res) => {
     }
     return;
   }
+  // Album art for the audio player: 200 image, 204 when the song has no cover, JSON error otherwise.
+  if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/api/cover') {
+    if (!tokenOk(req, url)) return json(res, 401, { error: 'Unauthorized' });
+    try { await engine.coverFile(url.searchParams.get('path') || '/', req, res, { refresh: url.searchParams.get('refresh') === '1' }); }
+    catch (e) {
+      if (res.headersSent) { try { res.destroy(); } catch {} return; }
+      json(res, e.status || 500, { error: e.errorMessage || e.message || 'Cover lookup failed' });
+    }
+    return;
+  }
 
   if (key === 'GET /api/health') return json(res, 200, await routes[key]());
   if (!tokenOk(req, url)) return json(res, 401, { error: 'Unauthorized' });

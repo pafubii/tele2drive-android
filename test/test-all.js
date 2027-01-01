@@ -20,6 +20,8 @@ process.argv = ['node', 'main.js', '--data', dataDir, '--port', String(PORT), '-
 
 const { server, engine } = require(path.join(PROJ, 'main.js'));
 const cifra = require(path.join(PROJ, 'src', 'cifra.js'));
+const covers = require(path.join(PROJ, 'src', 'covers.js'));
+const fx = require('./media-fixtures');
 const BASE = `http://127.0.0.1:${PORT}`;
 
 async function call(method, pathname, { body, raw, token = TOKEN, headers = {} } = {}) {
@@ -497,6 +499,243 @@ async function step(name, fn) {
     const u = await post('/api/vault/unlock', { password: 'vault-pass-1' });
     assert.strictEqual(u.status, 200);
     assert.ok((await get(S, { headers: { Range: 'bytes=500000-500099' } })).data.equals(plain.subarray(500000, 500100)), 'streams again after unlocking');
+  });
+
+  await step('photos: images stream inline with their own type and byte ranges (encrypted drive)', async () => {
+    const pic = fx.png(40, 30, [250, 120, 40]);
+    assert.strictEqual((await upload('/Documents', 'sunset.png', pic)).status, 200);
+    assert.strictEqual((await upload('/Documents', 'scan.jpg', Buffer.concat([Buffer.from([0xFF, 0xD8, 0xFF, 0xE0]), Buffer.alloc(5000, 7)]))).status, 200);
+    assert.strictEqual((await upload('/Documents', 'anim.gif', Buffer.concat([Buffer.from('GIF89a', 'latin1'), Buffer.alloc(900, 1)]))).status, 200);
+    assert.strictEqual((await upload('/Documents', 'modern.webp', Buffer.concat([Buffer.from('RIFF', 'latin1'), Buffer.alloc(4), Buffer.from('WEBP', 'latin1'), Buffer.alloc(300, 2)]))).status, 200);
+    const S = '/api/stream?path=' + encodeURIComponent('/Documents/sunset.png');
+    const full = await get(S);
+    assert.strictEqual(full.status, 200);
+    assert.strictEqual(full.headers.get('content-type'), 'image/png');
+    assert.strictEqual(full.headers.get('accept-ranges'), 'bytes');
+    assert.ok(String(full.headers.get('content-disposition')).startsWith('inline;'));
+    assert.ok(/default-src 'none'/.test(full.headers.get('content-security-policy') || ''), 'inline stream carries a restrictive CSP: ' + full.headers.get('content-security-policy'));
+    assert.ok(full.data.equals(pic), 'PNG arrives byte-exact through decryption');
+    const r = await get(S, { headers: { Range: 'bytes=0-7' } });
+    assert.strictEqual(r.status, 206);
+    assert.ok(r.data.equals(pic.subarray(0, 8)) && r.data.subarray(1, 4).toString('latin1') === 'PNG', 'range of a PNG');
+    const head = await fetch(BASE + S, { method: 'HEAD', headers: { 'x-t2d-token': TOKEN } });
+    assert.strictEqual(head.status, 200);
+    assert.strictEqual(head.headers.get('content-type'), 'image/png');
+    assert.strictEqual(head.headers.get('content-length'), String(pic.length));
+    assert.strictEqual((await get('/api/stream?path=' + encodeURIComponent('/Documents/scan.jpg'))).headers.get('content-type'), 'image/jpeg');
+    assert.strictEqual((await get('/api/stream?path=' + encodeURIComponent('/Documents/anim.gif'))).headers.get('content-type'), 'image/gif');
+    assert.strictEqual((await get('/api/stream?path=' + encodeURIComponent('/Documents/modern.webp'))).headers.get('content-type'), 'image/webp');
+    // a plain download is still an attachment without a media type
+    const dl = await get('/api/download?path=' + encodeURIComponent('/Documents/sunset.png'));
+    assert.strictEqual(dl.headers.get('content-type'), 'application/octet-stream');
+    assert.ok(String(dl.headers.get('content-disposition')).startsWith('attachment;'));
+    // images have no album cover
+    assert.strictEqual((await get('/api/cover?path=' + encodeURIComponent('/Documents/sunset.png'))).status, 204);
+  });
+
+  await step('covers: embedded art in MP3 (ID3v2.2/v2.3/v2.4) and FLAC files, read through the vault', async () => {
+    const cover = fx.png(64, 64, [200, 30, 90]);
+    const prevLookup = engine._coverLookup;
+    let lookups = 0;
+    engine._coverLookup = async () => { lookups++; return null; };
+    try {
+      const files = {
+        'track01.mp3': fx.mp3({ tag: fx.id3Tag({ major: 3, enc: 0, title: 'Blue Monday', artist: 'New Order', album: 'Power, Corruption & Lies', picture: cover }), seed: 1 }),
+        'track02.mp3': fx.mp3({ tag: fx.id3Tag({ major: 4, enc: 1, title: 'Café del Mar', artist: 'Energy 52', album: 'Classics', picture: cover }), seed: 2 }),
+        'track03.mp3': fx.mp3({ tag: fx.id3Tag({ major: 2, enc: 0, title: 'Windowlicker', artist: 'Aphex Twin', picture: cover }), seed: 3 }),
+        'song.flac': fx.flac({ title: 'Teardrop', artist: 'Massive Attack', album: 'Mezzanine', picture: cover }),
+      };
+      for (const [name, buf] of Object.entries(files)) {
+        const up = await upload('/Documents', name, buf);
+        assert.strictEqual(up.status, 200, name + ': ' + JSON.stringify(up.data));
+        assert.ok(engine.index.get('/Documents/' + name).parts[0].cx, name + ' is stored encrypted');
+        const S = '/api/cover?path=' + encodeURIComponent('/Documents/' + name);
+        const r = await get(S);
+        assert.strictEqual(r.status, 200, name + ' cover status: ' + JSON.stringify(r.data));
+        assert.strictEqual(r.headers.get('content-type'), 'image/png', name + ' cover type');
+        assert.ok(Buffer.isBuffer(r.data) && r.data.equals(cover), name + ' embedded cover bytes');
+        assert.ok(String(r.headers.get('x-cover')).startsWith('embedded;'), name + ' source: ' + r.headers.get('x-cover'));
+        const again = await fetch(BASE + S, { method: 'HEAD', headers: { 'x-t2d-token': TOKEN } });
+        assert.strictEqual(again.status, 200);
+        assert.strictEqual(again.headers.get('content-length'), String(cover.length));
+        assert.strictEqual((await again.arrayBuffer()).byteLength, 0, 'HEAD has no body');
+      }
+      assert.strictEqual(lookups, 0, 'embedded art must not trigger an online lookup');
+      const meta = await engine.coverFor('/Documents/track02.mp3');
+      assert.strictEqual(meta.artist, 'Energy 52'); assert.strictEqual(meta.title, 'Café del Mar'); // ID3v2.4, UTF-16 with BOM
+      const fl = await engine.coverFor('/Documents/song.flac');
+      assert.deepStrictEqual([fl.artist, fl.title, fl.album], ['Massive Attack', 'Teardrop', 'Mezzanine']);
+      const v2 = await engine.coverFor('/Documents/track01.mp3');
+      assert.deepStrictEqual([v2.artist, v2.title, v2.album], ['New Order', 'Blue Monday', 'Power, Corruption & Lies']);
+      // the cover is cached on disk: it is still served if Telegram becomes unavailable
+      const cached = fs.readdirSync(path.join(dataDir, 'covers'));
+      assert.ok(cached.filter((f) => f.endsWith('.img')).length >= 4, 'cover cache files: ' + cached.join(', '));
+      // locking the vault closes the cover endpoint like the stream
+      assert.strictEqual((await post('/api/vault/lock')).data.state.locked, true);
+      assert.strictEqual((await get('/api/cover?path=' + encodeURIComponent('/Documents/track01.mp3'))).status, 403);
+      assert.strictEqual((await post('/api/vault/unlock', { password: 'vault-pass-1' })).status, 200);
+      assert.strictEqual((await get('/api/cover?path=' + encodeURIComponent('/Documents/track01.mp3'))).status, 200);
+      // token and error rules
+      assert.strictEqual((await get('/api/cover?path=' + encodeURIComponent('/Documents/track01.mp3'), { token: '' })).status, 401);
+      assert.strictEqual((await get('/api/cover?path=' + encodeURIComponent('/Documents/nope.mp3'))).status, 404);
+      assert.strictEqual((await get('/api/cover?path=' + encodeURIComponent('/Documents'))).status, 400);
+    } finally { engine._coverLookup = prevLookup; }
+  });
+
+  await step('covers: online lookup (tags or file name), disk cache, misses, errors and non-audio files', async () => {
+    const art = fx.png(48, 48, [10, 200, 120]);
+    const calls = [];
+    let behaviour = 'hit';
+    engine._coverLookup = async (want) => {
+      calls.push(want);
+      if (behaviour === 'throw') throw new Error('offline');
+      if (behaviour === 'miss') return null;
+      return { data: art, mime: 'image/png', source: 'itunes', artist: 'Daft Punk', title: 'Get Lucky', album: 'Random Access Memories' };
+    };
+    try {
+      const up1 = await upload('/Documents', 'Daft Punk - Get Lucky (Official Video).mp3', fx.mp3({ bytes: 30000, seed: 5 }));
+      assert.strictEqual(up1.status, 200);
+      const S1 = '/api/cover?path=' + encodeURIComponent('/Documents/Daft Punk - Get Lucky (Official Video).mp3');
+      const r1 = await get(S1);
+      assert.strictEqual(r1.status, 200, JSON.stringify(r1.data));
+      assert.strictEqual(r1.headers.get('content-type'), 'image/png');
+      assert.ok(r1.data.equals(art), 'online cover bytes');
+      assert.ok(String(r1.headers.get('x-cover')).startsWith('itunes;'), 'source header: ' + r1.headers.get('x-cover'));
+      assert.deepStrictEqual(calls[0], { artist: 'Daft Punk', title: 'Get Lucky', album: '' }, 'artist/title guessed from the file name: ' + JSON.stringify(calls[0]));
+      // second request comes from the cache
+      assert.ok((await get(S1)).data.equals(art));
+      assert.strictEqual(calls.length, 1, 'cached cover must not be looked up again');
+      assert.strictEqual((await get(S1 + '&refresh=1')).status, 200);
+      assert.strictEqual(calls.length, 2, 'refresh=1 bypasses the cache');
+
+      // tags win over the file name, and no picture in the tag means online lookup with the tag text
+      const tagged = fx.mp3({ tag: fx.id3Tag({ major: 3, enc: 3, title: 'Veridis Quo', artist: 'Daft Punk', album: 'Discovery' }), bytes: 25000, seed: 6 });
+      assert.strictEqual((await upload('/Documents', '01 - Whatever.mp3', tagged)).status, 200);
+      const r2 = await get('/api/cover?path=' + encodeURIComponent('/Documents/01 - Whatever.mp3'));
+      assert.strictEqual(r2.status, 200);
+      assert.deepStrictEqual(calls[calls.length - 1], { artist: 'Daft Punk', title: 'Veridis Quo', album: 'Discovery' }, 'query built from ID3 text frames: ' + JSON.stringify(calls[calls.length - 1]));
+
+      // containers whose tags are not read (m4a) fall back to the file name
+      assert.strictEqual((await upload('/Documents', 'Massive Attack - Teardrop.m4a', fx.filler(25000, 7))).status, 200);
+      assert.strictEqual((await get('/api/cover?path=' + encodeURIComponent('/Documents/Massive Attack - Teardrop.m4a'))).status, 200);
+      assert.deepStrictEqual(calls[calls.length - 1], { artist: 'Massive Attack', title: 'Teardrop', album: '' });
+
+      // nothing found -> 204 and the miss is remembered
+      behaviour = 'miss';
+      assert.strictEqual((await upload('/Documents', 'Nobody - Nothing Here.mp3', fx.filler(20000, 8))).status, 200);
+      const S3 = '/api/cover?path=' + encodeURIComponent('/Documents/Nobody - Nothing Here.mp3');
+      const before = calls.length;
+      const r3 = await get(S3);
+      assert.strictEqual(r3.status, 204);
+      assert.strictEqual(r3.headers.get('x-cover'), 'none');
+      assert.strictEqual(calls.length, before + 1);
+      assert.strictEqual((await get(S3)).status, 204);
+      assert.strictEqual(calls.length, before + 1, 'a remembered miss is not looked up again');
+      // ... but a forced refresh tries again
+      behaviour = 'hit';
+      const r3b = await get(S3 + '&refresh=1');
+      assert.strictEqual(r3b.status, 200);
+      assert.ok(r3b.data.equals(art));
+
+      // a failing lookup is not an error for the caller
+      behaviour = 'throw';
+      assert.strictEqual((await upload('/Documents', 'Broken - Lookup.mp3', fx.filler(20000, 9))).status, 200);
+      assert.strictEqual((await get('/api/cover?path=' + encodeURIComponent('/Documents/Broken - Lookup.mp3'))).status, 204);
+
+      // non-audio files never trigger a lookup
+      const beforeNA = calls.length;
+      assert.strictEqual((await get('/api/cover?path=' + encodeURIComponent('/Documents/secret.mp4'))).status, 204);
+      assert.strictEqual((await get('/api/cover?path=' + encodeURIComponent('/Documents/sunset.png'))).status, 204);
+      assert.strictEqual(calls.length, beforeNA, 'videos and images have no album cover lookup');
+    } finally { engine._coverLookup = covers.lookupOnline; }
+  });
+
+  await step('covers: music helpers (track names, ID3/FLAC parsing) and online catalogue matching', async () => {
+    const eq = (a, b, msg) => assert.deepStrictEqual(JSON.parse(JSON.stringify(a)), b, msg);
+    // ── names ──
+    eq(covers.parseTrackName('01 - Daft Punk - Get Lucky (Official Video).mp3'), { artist: 'Daft Punk', title: 'Get Lucky', album: '' });
+    eq(covers.parseTrackName('Daft_Punk_-_One_More_Time.mp3'), { artist: 'Daft Punk', title: 'One More Time', album: '' });
+    eq(covers.parseTrackName('New Order - Power, Corruption & Lies - 03 - Blue Monday.flac'), { artist: 'New Order', title: 'Blue Monday', album: 'Power, Corruption & Lies' });
+    eq(covers.parseTrackName('07. Teardrop.mp3'), { artist: '', title: 'Teardrop', album: '' });
+    eq(covers.parseTrackName('Song [HD] (Lyrics).mp3'), { artist: '', title: 'Song', album: '' });
+    eq(covers.parseTrackName('AC_DC_-_Back_In_Black.m4a'), { artist: 'AC DC', title: 'Back In Black', album: '' });
+    eq(covers.parseTrackName('plain-title.mp3'), { artist: '', title: 'plain-title', album: '' });
+    // ── parsers on bad input ──
+    assert.strictEqual(covers.parseID3(Buffer.from('not a tag at all')), null);
+    assert.strictEqual(covers.parseFLAC(Buffer.from('not flac')), null);
+    assert.strictEqual(covers.id3TotalSize(fx.id3Tag({ major: 3, title: 'x', picture: fx.png(2, 2) })), fx.id3Tag({ major: 3, title: 'x', picture: fx.png(2, 2) }).length);
+    // ── ID3v2.3 with UTF-16 text; ID3v2.4 big-endian UTF-16 ──
+    const p = fx.png(8, 8, [1, 2, 3]);
+    const t3 = covers.parseID3(fx.id3Tag({ major: 3, enc: 1, title: 'Über Ärtist', artist: 'Björk', album: 'Homogenic', picture: p }));
+    eq({ title: t3.title, artist: t3.artist, album: t3.album }, { title: 'Über Ärtist', artist: 'Björk', album: 'Homogenic' });
+    assert.ok(t3.picture && t3.picture.data.equals(p) && t3.picture.mime === 'image/png');
+    const t4 = covers.parseID3(fx.id3Tag({ major: 4, enc: 2, title: '日本語のタイトル', artist: 'Ария', picture: p }));
+    eq({ title: t4.title, artist: t4.artist }, { title: '日本語のタイトル', artist: 'Ария' });
+    const t2 = covers.parseID3(fx.id3Tag({ major: 2, enc: 0, title: 'Old Tag', artist: 'V2.2', picture: p }));
+    eq({ title: t2.title, artist: t2.artist }, { title: 'Old Tag', artist: 'V2.2' });
+    assert.ok(t2.picture && t2.picture.data.equals(p));
+    // a tag cut short in the middle of the picture gives back what is complete, without throwing
+    const whole = fx.id3Tag({ major: 3, title: 'Cut', artist: 'Short', picture: fx.png(16, 16) });
+    const cut = covers.parseID3(whole.subarray(0, 60));
+    assert.ok(cut === null || !cut.picture, 'a truncated APIC frame is ignored');
+    // ── FLAC without picture: tags only ──
+    const fl = covers.parseFLAC(fx.flac({ title: 'Angel', artist: 'Massive Attack', album: 'Mezzanine' }));
+    eq({ title: fl.title, artist: fl.artist, album: fl.album, pic: fl.picture }, { title: 'Angel', artist: 'Massive Attack', album: 'Mezzanine', pic: null });
+
+    // ── online lookup with a fake transport (no network in tests) ──
+    const jpeg = Buffer.concat([Buffer.from([0xFF, 0xD8, 0xFF, 0xE0]), Buffer.alloc(200, 9)]);
+    const seen = [];
+    const fakeGet = async (url) => {
+      seen.push(url);
+      if (url.startsWith('https://itunes.apple.com/search')) return Buffer.from(JSON.stringify({ results: [
+        { artistName: 'Karaoke Hits', trackName: 'Blue Monday (Karaoke Version)', collectionName: 'Karaoke', artworkUrl100: 'https://cdn.example/100x100bb.jpg' },
+        { artistName: 'New Order', trackName: 'Blue Monday', collectionName: 'Substance', artworkUrl100: 'https://is1.example/image/thumb/abc/100x100bb.jpg' },
+      ] }));
+      if (url === 'https://is1.example/image/thumb/abc/600x600bb.jpg') return jpeg;
+      if (url.startsWith('https://api.deezer.com/search')) return Buffer.from(JSON.stringify({ data: [
+        { artist: { name: 'New Order' }, title: 'Blue Monday', album: { title: 'Singles', cover_xl: 'https://dz.example/cover/1000x1000.jpg' } },
+      ] }));
+      if (url === 'https://dz.example/cover/1000x1000.jpg') return p;
+      throw new Error('unexpected URL ' + url);
+    };
+    const hit = await covers.lookupOnline({ artist: 'New Order', title: 'Blue Monday' }, { httpGet: fakeGet });
+    assert.ok(hit, 'iTunes hit');
+    assert.strictEqual(hit.source, 'itunes'); assert.strictEqual(hit.album, 'Substance'); assert.strictEqual(hit.mime, 'image/jpeg');
+    assert.ok(hit.data.equals(jpeg), 'cover bytes came from the 600x600 artwork URL');
+    assert.ok(seen.includes('https://is1.example/image/thumb/abc/600x600bb.jpg'), 'artworkUrl100 upgraded to 600x600bb: ' + JSON.stringify(seen));
+    assert.ok(!seen.some((u) => u.includes('deezer')), 'Deezer not asked when iTunes had the song');
+
+    // iTunes has nothing that matches -> Deezer
+    seen.length = 0;
+    const deezerOnly = async (url) => {
+      seen.push(url);
+      if (url.startsWith('https://itunes.apple.com/search')) return Buffer.from(JSON.stringify({ results: [{ artistName: 'Somebody Else', trackName: 'Different Song', artworkUrl100: 'https://cdn.example/100x100bb.jpg' }] }));
+      return fakeGet(url);
+    };
+    const hit2 = await covers.lookupOnline({ artist: 'New Order', title: 'Blue Monday' }, { httpGet: deezerOnly });
+    assert.ok(hit2 && hit2.source === 'deezer' && hit2.mime === 'image/png' && hit2.data.equals(p), 'Deezer fallback: ' + JSON.stringify(hit2 && { s: hit2.source, m: hit2.mime }));
+    assert.ok(seen.some((u) => u.startsWith('https://api.deezer.com/search')), 'Deezer was asked');
+
+    // iTunes unreachable, cover URL returns HTML, nothing matches -> null
+    const htmlOnly = async (url) => {
+      seen.push(url);
+      if (url.startsWith('https://itunes.apple.com/search')) return Buffer.from(JSON.stringify({ results: [{ artistName: 'New Order', trackName: 'Blue Monday', artworkUrl100: 'https://cdn.example/100x100bb.jpg' }] }));
+      if (url.startsWith('https://cdn.example/')) return Buffer.from('<html>not an image</html>');
+      if (url.startsWith('https://api.deezer.com/search')) return Buffer.from(JSON.stringify({ data: [] }));
+      throw new Error('unexpected URL ' + url);
+    };
+    assert.strictEqual(await covers.lookupOnline({ artist: 'New Order', title: 'Blue Monday' }, { httpGet: htmlOnly }), null, 'non-image responses are rejected');
+    const offline = async () => { throw new Error('network down'); };
+    assert.strictEqual(await covers.lookupOnline({ artist: 'New Order', title: 'Blue Monday' }, { httpGet: offline }), null, 'network errors give null, not a throw');
+    assert.strictEqual(await covers.lookupOnline({ artist: '', title: '' }, { httpGet: offline }), null, 'nothing to search for');
+    // a bare title (no artist in file name) needs a real title match
+    assert.ok((await covers.lookupOnline({ title: 'Blue Monday' }, { httpGet: fakeGet })).title === 'Blue Monday');
+    // weak matches are refused (different title and artist)
+    const weak = async (url) => {
+      if (url.startsWith('https://itunes.apple.com/search')) return Buffer.from(JSON.stringify({ results: [{ artistName: 'Nobody', trackName: 'Unrelated', artworkUrl100: 'https://cdn.example/100x100bb.jpg' }] }));
+      return Buffer.from(JSON.stringify({ data: [] }));
+    };
+    assert.strictEqual(await covers.lookupOnline({ artist: 'New Order', title: 'Blue Monday' }, { httpGet: weak }), null, 'unrelated songs are not used as covers');
   });
 
   await step('vault: locking hides files again; unlocking works a second time', async () => {

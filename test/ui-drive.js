@@ -34,12 +34,22 @@ function makeWav(seconds = 1, rate = 8000, freq = 440) {
   return buf;
 }
 fs.writeFileSync(path.join(tmpDir, 'tone.wav'), makeWav());
+// A second playable song whose name the stub "catalogue" knows (serve-ui.js), so the player gets a cover.
+fs.writeFileSync(path.join(tmpDir, 'Daft Punk - Get Lucky.wav'), makeWav(1, 8000, 660));
+// Real, decodable pictures for the photo viewer (built in memory; see media-fixtures.js).
+const fx = require('./media-fixtures');
+fs.writeFileSync(path.join(tmpDir, '01-sunset.png'), fx.png(160, 120, [250, 140, 60]));
+fs.writeFileSync(path.join(tmpDir, '02-beach.png'), fx.png(120, 160, [40, 180, 230]));
+// A file the WebView cannot decode: the viewer must explain it and point at Download.
+fs.writeFileSync(path.join(tmpDir, '03-broken.heic'), Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from('ftypheic', 'latin1'), Buffer.alloc(500, 0x5A)]));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
 const consoleErrors = [];
 const failedRequests = [];
-const streamResponses = []; // HTTP statuses seen for /api/stream (the in-app media player)
+const streamResponses = []; // HTTP statuses seen for /api/stream (the in-app player and photo viewer)
+const streamUrls = [];
+const coverResponses = []; // { status, url } seen for /api/cover (album art)
 
 const chrome = spawn(CHROME, [
   '--headless=new', '--disable-gpu', '--hide-scrollbars', '--mute-audio', '--no-first-run', '--no-default-browser-check',
@@ -133,9 +143,11 @@ async function waitJson(url, timeout = 15000) {
       consoleErrors.push('LOG ' + m.params.entry.text + ' ' + (m.params.entry.url || ''));
     } else if (m.method === 'Network.responseReceived' && m.params.response.status >= 400) {
       failedRequests.push(m.params.response.status + ' ' + m.params.response.url);
-      if (m.params.response.url.includes('/api/stream')) streamResponses.push(m.params.response.status);
+      if (m.params.response.url.includes('/api/stream')) { streamResponses.push(m.params.response.status); streamUrls.push(m.params.response.url); }
     } else if (m.method === 'Network.responseReceived' && m.params.response.url.includes('/api/stream')) {
-      streamResponses.push(m.params.response.status);
+      streamResponses.push(m.params.response.status); streamUrls.push(m.params.response.url);
+    } else if (m.method === 'Network.responseReceived' && m.params.response.url.includes('/api/cover')) {
+      coverResponses.push({ status: m.params.response.status, url: m.params.response.url });
     } else if (m.method === 'Network.loadingFailed' && !m.params.canceled) {
       failedRequests.push('FAILED ' + m.params.errorText + ' ' + (m.params.requestId || ''));
     }
@@ -334,6 +346,10 @@ async function waitJson(url, timeout = 15000) {
     await js(`(() => { const a = document.querySelector('#playerOverlay audio.player-el'); a.muted = true; return a.play().then(() => 'playing', (e) => 'blocked: ' + e.message); })()`);
     await waitFor(`(() => { const a = document.querySelector('#playerOverlay audio.player-el'); return !!a && !a.paused && a.currentTime > 0.25; })()`, 8000, 'playback advancing (currentTime > 0.25 s)');
     assert((await js(`document.querySelector('#playerMsg').classList.contains('hidden')`)), 'no status/error message while playing: ' + (await text('#playerMsg')));
+    // tone.wav is not in the stub catalogue and carries no tags: no cover is found (204), so the
+    // music-note art stays as the fallback.
+    await sleep(400);
+    assert(await js(`!document.querySelector('.player-art').classList.contains('has-cover') && !!document.querySelector('.player-art svg') && !document.querySelector('.player-art img')`), 'music-note fallback stays when the song has no cover');
     await waitFor(`document.querySelector('#toast').classList.contains('hidden')`, 6000, 'upload toast gone before the player screenshot');
     await shot('08b-player-audio');
     // Download from inside the player goes through the Android bridge; the player stays open.
@@ -391,6 +407,135 @@ async function waitJson(url, timeout = 15000) {
     await waitFor(`document.querySelector('#fileList').innerText.includes('clip.mp4')`, 5000, 'folder list restored after the video player');
   });
 
+  await step('player: album cover is looked up for a song and shown on the now-playing card', async () => {
+    const doc = await send('DOM.getDocument', { depth: 1 });
+    const node = await send('DOM.querySelector', { nodeId: doc.root.nodeId, selector: '#fileInput' });
+    await send('DOM.setFileInputFiles', { nodeId: node.nodeId, files: [path.join(tmpDir, 'Daft Punk - Get Lucky.wav')] });
+    await waitFor(`document.querySelector('#fileList').innerText.includes('Daft Punk - Get Lucky.wav')`, 10000, 'song uploaded');
+    await waitFor(`!document.querySelector('#uploadMini') || document.querySelector('#uploadMini').classList.contains('hidden')`, 10000, 'upload finished');
+    await sleep(300);
+    await js(`[...document.querySelectorAll('#fileList .file-card')].find((e) => e.innerText.includes('Daft Punk - Get Lucky.wav')).click()`);
+    await waitFor(`!document.querySelector('#sheetOverlay').classList.contains('hidden')`, 3000, 'item sheet');
+    await clickText('#sheetItems button', 'Play audio');
+    await waitFor(`!document.querySelector('#playerOverlay').classList.contains('hidden') && !!document.querySelector('#playerOverlay audio.player-el')`, 4000, 'audio player opened');
+    // the cover is fetched from /api/cover (serve-ui.js stubs the "online catalogue") and fades in over the music note
+    await waitFor(`(() => { const a = document.querySelector('.player-art'); const i = a && a.querySelector('img.player-cover'); return !!i && i.complete && i.naturalWidth === 96 && a.classList.contains('has-cover'); })()`, 8000, 'cover image loaded into the player art');
+    const cover = await js(`(() => { const a = document.querySelector('.player-art'); const i = a.querySelector('img.player-cover'); const cs = getComputedStyle(i); return { w: i.naturalWidth, h: i.naturalHeight, fit: cs.objectFit, opacity: cs.opacity, blob: i.src.slice(0, 5), noteStillThere: !!a.querySelector('svg'), title: document.querySelector('#playerName').textContent }; })()`);
+    assert(cover.w === 96 && cover.h === 96, 'cover picture dimensions: ' + JSON.stringify(cover));
+    assert(cover.fit === 'cover' && cover.blob === 'blob:', 'cover fills the art box: ' + JSON.stringify(cover));
+    assert(cover.noteStillThere && cover.title === 'Daft Punk - Get Lucky.wav', 'note icon kept underneath / title unchanged: ' + JSON.stringify(cover));
+    const req = coverResponses.find((c) => c.url.includes('Get%20Lucky.wav'));
+    assert(req && req.status === 200 && req.url.includes('/api/cover?path=%2FDocs%2FDaft%20Punk%20-%20Get%20Lucky.wav') && req.url.includes('t=uitest'), 'cover request: ' + JSON.stringify(coverResponses));
+    assert(coverResponses.some((c) => c.url.includes('tone.wav') && c.status === 204), 'tone.wav had no cover (204): ' + JSON.stringify(coverResponses));
+    // (The stub in serve-ui.js only answers for artist "Daft Punk" / title "Get Lucky", so getting
+    // a cover at all shows the file name was parsed into artist and title before the lookup.)
+    // real audio still arrives and plays while the cover is displayed
+    await waitFor(`(() => { const a = document.querySelector('#playerOverlay audio.player-el'); return !!a && a.readyState >= 2 && Math.abs(a.duration - 1) < 0.05; })()`, 8000, 'audio metadata loaded');
+    await js(`(() => { const a = document.querySelector('#playerOverlay audio.player-el'); a.muted = true; return a.play().then(() => 'playing', (e) => 'blocked: ' + e.message); })()`);
+    await waitFor(`(() => { const a = document.querySelector('#playerOverlay audio.player-el'); return !!a && !a.paused && a.currentTime > 0.2; })()`, 8000, 'playback advancing');
+    await waitFor(`document.querySelector('#toast').classList.contains('hidden')`, 6000, 'upload toast gone before the cover screenshot');
+    await sleep(300);
+    await shot('08d-player-cover');
+    await js(`document.querySelector('#playerClose').click()`);
+    await waitFor(`document.querySelector('#playerOverlay').classList.contains('hidden') && !document.querySelector('#playerOverlay audio')`, 4000, 'player closed');
+    await waitFor(`history.state && history.state.t2d !== 'player'`, 4000, 'player history entry removed');
+  });
+
+  await step('photo viewer: images open from the folder, move with buttons/swipe/keys, zoom on double tap, and close with back or X', async () => {
+    const doc = await send('DOM.getDocument', { depth: 1 });
+    const node = await send('DOM.querySelector', { nodeId: doc.root.nodeId, selector: '#fileInput' });
+    await send('DOM.setFileInputFiles', { nodeId: node.nodeId, files: [path.join(tmpDir, '01-sunset.png'), path.join(tmpDir, '02-beach.png'), path.join(tmpDir, '03-broken.heic')] });
+    await waitFor(`(() => { const t = document.querySelector('#fileList').innerText; return t.includes('01-sunset.png') && t.includes('02-beach.png') && t.includes('03-broken.heic'); })()`, 10000, 'pictures uploaded');
+    await waitFor(`!document.querySelector('#uploadMini') || document.querySelector('#uploadMini').classList.contains('hidden')`, 10000, 'upload finished');
+    await sleep(300);
+    await js(`window.T2D.calls = []`);
+    await js(`[...document.querySelectorAll('#fileList .file-card')].find((e) => e.innerText.includes('01-sunset.png')).click()`);
+    await waitFor(`!document.querySelector('#sheetOverlay').classList.contains('hidden')`, 3000, 'item sheet for a photo');
+    const st = await text('#sheet');
+    assert(st.includes('View photo') && /streams from Telegram/i.test(st), 'photo sheet offers the viewer: ' + st);
+    assert(!st.includes('Play video') && !st.includes('Play audio'), 'a picture is not offered to the media player: ' + st);
+    await waitFor(`document.querySelector('#toast').classList.contains('hidden')`, 6000, 'toast gone before the sheet screenshot');
+    await shot('08e-item-sheet-photo');
+    assert((await clickText('#sheetItems button', 'View photo')) === 'ok', 'click View photo');
+    await waitFor(`!document.querySelector('#photoOverlay').classList.contains('hidden') && document.querySelector('#photoImg').classList.contains('ready') && parseFloat(getComputedStyle(document.querySelector('#photoImg')).opacity) > 0.99`, 6000, 'photo viewer open with the picture decoded and faded in');
+    const p1 = await js(`(() => { const i = document.querySelector('#photoImg'); const cs = getComputedStyle(i); return { src: i.getAttribute('src'), w: i.naturalWidth, h: i.naturalHeight, title: document.querySelector('#photoName').textContent, sub: document.querySelector('#photoSub').textContent, opacity: cs.opacity, prevHidden: document.querySelector('#photoPrev').classList.contains('hidden'), nextHidden: document.querySelector('#photoNext').classList.contains('hidden'), msg: document.querySelector('#photoMsg').classList.contains('hidden') }; })()`);
+    assert(p1.src === '/api/stream?path=%2FDocs%2F01-sunset.png&t=uitest', 'photo stream url: ' + p1.src);
+    assert(p1.w === 160 && p1.h === 120, 'first picture decoded at its real size: ' + JSON.stringify(p1));
+    assert(p1.title === '01-sunset.png' && p1.sub.includes('1 of 3') && p1.sub.includes('160 × 120'), 'title and counter: ' + JSON.stringify(p1));
+    assert(parseFloat(p1.opacity) > 0.99 && p1.msg && !p1.prevHidden && !p1.nextHidden, 'picture visible, no message, arrows shown for a gallery: ' + JSON.stringify(p1));
+    let calls = await js(`window.T2D.calls`);
+    assert(calls.some((c) => c.fn === 'setKeepAwake' && c.on === true), 'screen kept awake while viewing: ' + JSON.stringify(calls));
+    assert(!(await js(`document.querySelector('#playerOverlay').classList.contains('hidden')`)) === false, 'media player is not open');
+    await waitFor(`history.state && history.state.t2d === 'photo'`, 2000, 'photo entry in history');
+    // Next button: second picture, counter moves
+    await js(`document.querySelector('#photoNext').click()`);
+    await waitFor(`document.querySelector('#photoImg').classList.contains('ready') && document.querySelector('#photoName').textContent === '02-beach.png'`, 6000, 'second photo loaded');
+    const p2 = await js(`(() => { const i = document.querySelector('#photoImg'); return { src: i.getAttribute('src'), w: i.naturalWidth, h: i.naturalHeight, sub: document.querySelector('#photoSub').textContent }; })()`);
+    assert(p2.src === '/api/stream?path=%2FDocs%2F02-beach.png&t=uitest' && p2.w === 120 && p2.h === 160, 'second picture: ' + JSON.stringify(p2));
+    assert(p2.sub.includes('2 of 3') && p2.sub.includes('120 × 160'), 'second counter: ' + p2.sub);
+    await sleep(250);
+    await shot('08f-photo-viewer');
+    // Keyboard: right arrow -> third file, which is not a decodable picture: friendly message, Download offered
+    await js(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))`);
+    await waitFor(`document.querySelector('#photoName').textContent === '03-broken.heic' && !document.querySelector('#photoMsg').classList.contains('hidden') && /can't be shown here/.test(document.querySelector('#photoMsg').textContent)`, 6000, 'unsupported picture message');
+    const pm = await text('#photoMsg');
+    assert(/download/i.test(pm) && (await text('#photoSub')).includes('3 of 3'), 'message points at Download and the counter moved: ' + pm);
+    assert(!(await js(`document.querySelector('#photoImg').classList.contains('ready')`)), 'undecodable picture is not shown as ready');
+    await shot('08g-photo-unsupported');
+    // Previous button goes back to beach.png
+    await js(`document.querySelector('#photoPrev').click()`);
+    await waitFor(`document.querySelector('#photoImg').classList.contains('ready') && document.querySelector('#photoName').textContent === '02-beach.png'`, 6000, 'back to beach.png with the Previous button');
+    // Swipe left (touch pointer events dragged across the stage) -> next picture (03-broken.heic)...
+    const swipeLeft = `(() => { const st = document.querySelector('#photoStage'); const ev = (type, x) => st.dispatchEvent(new PointerEvent(type, { pointerId: 7, clientX: x, clientY: 400, pointerType: 'touch', isPrimary: true, bubbles: true, cancelable: true }));
+      ev('pointerdown', 320); ev('pointermove', 280); ev('pointermove', 200); ev('pointermove', 110); ev('pointerup', 110); return 1; })()`;
+    await js(swipeLeft);
+    await waitFor(`document.querySelector('#photoName').textContent === '03-broken.heic' && !document.querySelector('#photoMsg').classList.contains('hidden')`, 6000, 'swipe left moves to the next picture');
+    // ... and swiping left again on the last picture wraps around to the first
+    await js(swipeLeft);
+    await waitFor(`document.querySelector('#photoImg').classList.contains('ready') && document.querySelector('#photoName').textContent === '01-sunset.png'`, 6000, 'swiping left on the last picture wraps around to the first');
+    // A short drag does not change the picture (snaps back)
+    await js(`(() => { const st = document.querySelector('#photoStage'); const ev = (type, x) => st.dispatchEvent(new PointerEvent(type, { pointerId: 8, clientX: x, clientY: 400, pointerType: 'touch', isPrimary: true, bubbles: true, cancelable: true }));
+      ev('pointerdown', 200); ev('pointermove', 185); ev('pointerup', 185); return 1; })()`);
+    await sleep(350);
+    assert((await js(`document.querySelector('#photoName').textContent`)) === '01-sunset.png', 'a short drag does not change the photo');
+    // Double tap zooms in around the tapped spot; a second double tap zooms back out
+    await js(`(() => { const st = document.querySelector('#photoStage'); const ev = (type, x, y) => st.dispatchEvent(new PointerEvent(type, { pointerId: 9, clientX: x, clientY: y, pointerType: 'touch', isPrimary: true, bubbles: true, cancelable: true }));
+      ev('pointerdown', 200, 420); ev('pointerup', 200, 420); ev('pointerdown', 200, 420); ev('pointerup', 200, 420); return 1; })()`);
+    await sleep(250);
+    const z1 = await js(`(() => { const i = document.querySelector('#photoImg'); const m = /scale\\(([0-9.]+)\\)/.exec(i.style.transform); return { scale: m ? parseFloat(m[1]) : 0, zoomed: document.querySelector('#photoStage').classList.contains('zoomed'), navHidden: getComputedStyle(document.querySelector('#photoNext')).opacity }; })()`);
+    assert(z1.scale > 2 && z1.zoomed, 'double tap zooms in: ' + JSON.stringify(z1));
+    assert(z1.navHidden === '0', 'arrows hide while zoomed: ' + JSON.stringify(z1));
+    await js(`(() => { const st = document.querySelector('#photoStage'); const ev = (type, x, y) => st.dispatchEvent(new PointerEvent(type, { pointerId: 9, clientX: x, clientY: y, pointerType: 'touch', isPrimary: true, bubbles: true, cancelable: true }));
+      ev('pointerdown', 200, 420); ev('pointerup', 200, 420); ev('pointerdown', 200, 420); ev('pointerup', 200, 420); return 1; })()`);
+    await sleep(250);
+    const z2 = await js(`(() => { const i = document.querySelector('#photoImg'); const m = /scale\\(([0-9.]+)\\)/.exec(i.style.transform); return { scale: m ? parseFloat(m[1]) : 0, zoomed: document.querySelector('#photoStage').classList.contains('zoomed') }; })()`);
+    assert(z2.scale === 1 && !z2.zoomed, 'second double tap zooms back out: ' + JSON.stringify(z2));
+    // Download from inside the viewer goes through the Android bridge and keeps the viewer open
+    await js(`window.T2D.calls = []`);
+    await js(`document.querySelector('#photoDownload').click()`);
+    await sleep(250);
+    calls = await js(`window.T2D.calls`);
+    assert(calls.length === 1 && calls[0].fn === 'startDownload' && calls[0].u.startsWith('/api/download?path=%2FDocs%2F01-sunset.png') && calls[0].u.includes('t=uitest') && calls[0].n === '01-sunset.png' && calls[0].k === 'image', 'download from the photo viewer: ' + JSON.stringify(calls));
+    assert(!(await js(`document.querySelector('#photoOverlay').classList.contains('hidden')`)), 'viewer stays open after asking for a download');
+    // Phone back button closes the viewer, releases the stream and the screen
+    await js(`window.T2D.calls = []`);
+    await js(`history.back()`);
+    await waitFor(`document.querySelector('#photoOverlay').classList.contains('hidden') && !document.querySelector('#photoImg').getAttribute('src')`, 4000, 'photo viewer closed by back');
+    calls = await js(`window.T2D.calls`);
+    assert(calls.some((c) => c.fn === 'setKeepAwake' && c.on === false), 'keep-awake released when the viewer closes: ' + JSON.stringify(calls));
+    await waitFor(`document.querySelector('#fileList').innerText.includes('01-sunset.png') && history.state && history.state.t2d !== 'photo'`, 5000, 'folder list restored after closing the viewer');
+    // The X button closes the viewer too and leaves no viewer entry in history
+    await js(`[...document.querySelectorAll('#fileList .file-card')].find((e) => e.innerText.includes('01-sunset.png')).click()`);
+    await waitFor(`!document.querySelector('#sheetOverlay').classList.contains('hidden')`, 3000, 'item sheet again');
+    await clickText('#sheetItems button', 'View photo');
+    await waitFor(`!document.querySelector('#photoOverlay').classList.contains('hidden') && document.querySelector('#photoImg').classList.contains('ready')`, 6000, 'viewer reopened');
+    await js(`document.querySelector('#photoClose').click()`);
+    await waitFor(`document.querySelector('#photoOverlay').classList.contains('hidden') && !document.querySelector('#photoImg').getAttribute('src')`, 4000, 'photo viewer closed by its X button');
+    await waitFor(`history.state && history.state.t2d !== 'photo'`, 4000, 'photo history entry removed');
+    await waitFor(`document.querySelector('#fileList').innerText.includes('01-sunset.png')`, 5000, 'folder list restored after closing with X');
+    await js(`window.T2D.calls = []`);
+  });
+
   await step('rename through the sheet + modal updates the list', async () => {
     await js(`[...document.querySelectorAll('#fileList .file-card')].find((e) => e.innerText.includes('hello.txt')).click()`);
     await waitFor(`!document.querySelector('#sheetOverlay').classList.contains('hidden')`, 3000, 'item sheet');
@@ -430,7 +575,8 @@ async function waitJson(url, timeout = 15000) {
     await waitFor(`document.querySelector('#fileList').innerText.includes('Docs')`, 5000, 'root list');
     await sleep(300);
     await shot('10-home-files');
-    assert((await text('#heroFiles')) === '4', 'hero files 4 (got ' + (await text('#heroFiles')) + ')');
+    // 1 in the root + 7 in Docs: renamed.txt, tone.wav, clip.mp4, Daft Punk - Get Lucky.wav, sunset.png, beach.png, broken.heic
+    assert((await text('#heroFiles')) === '8', 'hero files 8 (got ' + (await text('#heroFiles')) + ')');
     assert((await text('#heroFolders')) === '1', 'hero folders 1');
     assert((await text('#heroBytes')).endsWith('KB'), 'hero bytes KB: ' + (await text('#heroBytes')));
     console.log('     hero:', (await text('#heroBytes')), 'files', await text('#heroFiles'), 'folders', await text('#heroFolders'));
@@ -490,11 +636,15 @@ async function waitJson(url, timeout = 15000) {
     await shot('16-after-signout');
   });
 
-  await step('player stream requests reached the backend as partial content (206)', async () => {
+  await step('stream requests reached the backend: partial content (206) for the player, whole images for the photo viewer', async () => {
     assert(streamResponses.length >= 1, 'no /api/stream responses were seen: ' + JSON.stringify(streamResponses));
     assert(streamResponses.every((s) => s === 206 || s === 200), 'unexpected /api/stream statuses: ' + JSON.stringify(streamResponses));
     assert(streamResponses.filter((s) => s === 206).length >= 1, 'the player never used a range request: ' + JSON.stringify(streamResponses));
+    for (const name of ['01-sunset.png', '02-beach.png']) {
+      assert(streamUrls.some((u) => u.includes('/api/stream?path=%2FDocs%2F' + name + '&t=uitest')), name + ' was not streamed from /api/stream: ' + JSON.stringify(streamUrls));
+    }
     console.log('     /api/stream responses:', JSON.stringify(streamResponses));
+    console.log('     /api/cover responses:', JSON.stringify(coverResponses.map((c) => c.status + ' ' + decodeURIComponent(c.url.replace(/^.*\/api\//, '')))));
   });
 
   // ---- report

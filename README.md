@@ -13,12 +13,18 @@ and this app see the same files, folders and encryption vault.
 | --- | --- |
 | ![Audio player](docs/screenshots/player-audio.png) | ![Video player](docs/screenshots/player-video.png) |
 
-> Screenshots come from the automated UI test run (fake Telegram backend, demo data).
+| Photo viewer | A photo the WebView cannot decode | Album cover in the player |
+| --- | --- | --- |
+| ![Photo viewer](docs/screenshots/photo-viewer.png) | ![Unsupported photo](docs/screenshots/photo-unsupported.png) | ![Album cover](docs/screenshots/player-cover.png) |
+
+> Screenshots come from the automated UI test run (fake Telegram backend, demo data; the test
+> pictures and the cover are generated patterns, not real photos).
 
 ## What it is – and what it is not
 
 - **Is:** a self-contained app: browse folders, play video and audio straight from the drive
-  (streamed, not downloaded first), upload from the phone, download to `Downloads/Tele2Drive`,
+  (streamed, not downloaded first), view photos from the drive in a full-screen viewer, show album
+  covers in the audio player, upload from the phone, download to `Downloads/Tele2Drive`,
   rename, delete, search, refresh from Telegram, and the optional encryption vault.
 - **Is not:** a `T:` drive mount (Android has no drive letters) and it does not run Electron or any
   Windows code.
@@ -51,6 +57,16 @@ so uninstall the release build first (Android refuses to update an app with a di
   position (encrypted files are decrypted on the fly, byte-exact, while the vault is unlocked). The
   button in the player's top bar downloads the file instead, and the screen stays on while the player
   is open. Video can go fullscreen from the video controls; the phone's back button closes the player.
+  For a song the player shows **album art**: first the cover embedded in the file (MP3 ID3v2 / FLAC
+  picture), otherwise one looked up online by artist and title (iTunes Search, then Deezer) using the
+  file's tags or its name (`Artist - Title.mp3`). Found covers are cached on the phone; when there is
+  none the music-note icon stays.
+- **Photos** – tap a picture and choose *View photo*. It opens full-screen straight from Telegram
+  (nothing is saved first; encrypted pictures are decrypted on the fly). Swipe left/right, use the
+  arrow buttons, the keyboard arrows, or the ◀ ▶ buttons to move through the pictures of the folder
+  (or of the current search results); pinch or double-tap to zoom, drag to pan while zoomed. The
+  button in the top bar downloads the picture; the back button closes the viewer. Formats the phone's
+  WebView cannot decode (often HEIC/HEIF, some TIFF) show a message pointing at Download.
 - **Download** – *Download* in the item sheet hands the file to Android's DownloadManager; it lands in
   `Downloads/Tele2Drive/` and a notification appears when it's done.
 - **Rename / Delete / New folder / Search** work like on the desktop.
@@ -83,9 +99,23 @@ Node.js 18.20.4 runtime (nodejs-mobile v18.20.4, libnode.so per ABI)
   to 1900 MiB per Telegram part are joined transparently; player streams are not added to the Transfers
   list. `/api/download` returns the same bytes as an attachment for DownloadManager and also honours
   `Range`, so interrupted downloads can resume.
+- The photo viewer is an `<img>` (inside the same page, with pinch/double-tap zoom and swipe) pointed
+  at `/api/stream?path=…&t=…` as well: `/api/stream` serves pictures inline with their image
+  `Content-Type` (JPEG, PNG, GIF, WebP, BMP, SVG, ICO, AVIF, HEIC/HEIF, TIFF) and a restrictive
+  `Content-Security-Policy` so a directly opened image/SVG cannot run script. Pictures are added to
+  the gallery from the folder (or search results) currently on screen and are not counted as transfers.
+- Album art comes from `/api/cover?path=…&t=…` (`src/covers.js` + `mobile-engine.js`): it reads the
+  first bytes of the audio file through the same decrypted `readRange` path and parses ID3v2.2–2.4
+  `APIC`/`PIC` frames or the FLAC `PICTURE` block; if there is none it looks the song up by artist and
+  title (`src/covers.js` `lookupOnline`: iTunes Search API → artwork upgraded to 600×600, Deezer as a
+  fallback) and keeps the best match. Results are cached in `covers/` inside the app's private data
+  directory (the file's size and modification time validate the entry; "no cover" is remembered for a
+  week; `refresh=1` forces a new lookup) and the cache is removed on sign-out. The endpoint answers
+  `200` with the image, `204` when there is no cover (or the file is not audio), and the same
+  `401`/`403`/`404` rules as the file stream (encrypted files need the unlocked vault).
 - `app/src/main/cpp/native-lib.cpp` – JNI shim that calls `node::Start` in `libnode.so`.
-- `app/src/main/assets/nodejs-project/` – the mobile backend (`main.js`, `src/mobile-engine.js`, reused
-  pure-JS Tele2Drive modules) and the web UI (`www/`).
+- `app/src/main/assets/nodejs-project/` – the mobile backend (`main.js`, `src/mobile-engine.js`, the
+  added `src/covers.js`, reused pure-JS Tele2Drive modules) and the web UI (`www/`).
 - Every launch picks a random free loopback port and a random 24-byte session token; the page talks to
   the backend on `127.0.0.1` only, and cleartext HTTP is allowed only for localhost
   (`res/xml/network_security_config.xml`).
@@ -152,11 +182,11 @@ keytool -genkeypair -v -keystore tele2drive-release.keystore -alias tele2drive \
 ## Tests
 
 ```powershell
-npm test                      # backend: 26 integration checks, no network, no Telegram account needed
+npm test                      # backend: 30 integration checks, no network, no Telegram account needed
 
 # UI (headless Chrome at phone size, against the same fake backend):
 npm run test:ui:server        # terminal 1: serves the real backend + Web UI on 127.0.0.1:47995
-npm run test:ui               # terminal 2: drives it with Chrome DevTools, 20 checks, screenshots -> test/.out/shots
+npm run test:ui               # terminal 2: drives it with Chrome DevTools, 22 checks, screenshots -> test/.out/shots
 ```
 
 - `test/test-all.js` runs the real HTTP server + `MobileEngine` in-process against `test/fake-telegram.js`
@@ -166,7 +196,14 @@ npm run test:ui               # terminal 2: drives it with Chrome DevTools, 20 c
   inline disposition, `HEAD`, full body, single / open-ended / suffix / clamped / unsatisfiable /
   multi-range requests, ranges across several Telegram parts, encrypted files decrypted at the
   requested offset (locked vault → 403, unlocked → bytes), token and 404/400 errors, and that player
-  streams do not appear as transfers.
+  streams do not appear as transfers. Photos and covers: image `Content-Type`s and byte ranges on
+  `/api/stream` (PNG/JPEG/GIF/WebP, inline disposition, CSP header, encrypted files), `/api/cover`
+  serving the picture embedded in MP3 (ID3v2.2, 2.3 and 2.4, Latin-1/UTF-16/UTF-8 text) and FLAC
+  files read through the vault and cached on disk, the online lookup (with a fake transport — no
+  network in tests) building its query from tags or from the file name, cache hits and "no cover"
+  misses (`204`), `refresh=1`, a failing lookup, non-audio files never being looked up, the vault
+  lock closing the endpoint, and `src/covers.js` parsing/matching unit checks
+  (`test/media-fixtures.js` builds the PNG / ID3 / FLAC files in memory).
 - `test/ui-drive.js` uses the installed Chrome/Chromium (set `CHROME_PATH` if it is not in the default
   Windows location) over the DevTools protocol; it stubs `window.T2D` and checks the bridge calls,
   file uploads through the file input, the item sheet, rename, search, transfers, settings, that
@@ -175,9 +212,19 @@ npm run test:ui               # terminal 2: drives it with Chrome DevTools, 20 c
   range response), decodes and plays inside the page, downloads through the player button, and closes
   with the back button or the X (releasing keep-awake and stopping the media); an MP4 whose bytes are
   not decodable opens the video player with `playsinline` and shows the "can't be played here" message.
+  Photo viewer: two real PNGs and an undecodable HEIC file are uploaded through the file input; the
+  sheet's *View photo* opens the viewer on the `/api/stream` URL, the next / previous buttons, the
+  keyboard arrows and a dragged swipe (synthetic pointer events) move through the gallery with the
+  counter and dimensions, a short drag snaps back, double taps zoom in around the spot and back out,
+  the HEIC file shows the message pointing at Download, Download calls the bridge, and the back
+  button or the X closes the viewer and releases keep-awake. Album cover: the UI test server stubs
+  the online lookup for one song name only, so the player shows the cover fetched from `/api/cover`
+  (blob image over the music-note icon) for that song while `tone.wav` answers `204` and keeps the
+  music-note fallback.
 - Neither test runs the APK on a device. On-device behaviour of `libnode.so` start-up, the WebView file
   chooser, DownloadManager, notifications, real video/audio codecs in the phone's WebView, fullscreen
-  video and playback smoothness over a real Telegram connection are not covered by automation.
+  video, touch zoom/swipe feel, real photo codecs, reachability of the cover catalogues and playback
+  smoothness over a real Telegram connection are not covered by automation.
 
 ## Project layout
 
@@ -213,9 +260,31 @@ docs/screenshots/                            README images
   usually a second or two, longer for 4K files. Watched data is not stored on the phone; only the
   first and last 1 MiB chunk of a file are kept in the engine's existing on-disk preview cache, which
   lets playback start quickly.
+- Photo viewing uses the image decoders built into the phone's Android System WebView. JPEG, PNG,
+  GIF, WebP, BMP and usually AVIF work everywhere; HEIC/HEIF (the iPhone camera default), TIFF and
+  some exotic variants often have no decoder and show the "can't be shown here" message — download
+  and open them in the gallery instead. Pictures are streamed whole (no zoom-into-detail tiles), so a
+  very large photo takes a moment to appear on a slow connection.
+- Album cover lookup needs an internet connection; without one only covers embedded in MP3/FLAC
+  files are shown. Embedded art is read from MP3 (ID3v2.2–2.4) and FLAC files only — not from M4A/MP4
+  or OGG/Opus tags — and other formats fall back to the online lookup by file name. The public
+  iTunes Search and Deezer endpoints are free and need no key but are rate-limited and can change or
+  be blocked in some regions/networks; a miss is remembered for a week (per file), and covers are
+  only looked up when the audio player is opened, one song at a time. Cover cache entries are small
+  (one image each, at most 8 MiB) and are deleted on sign-out.
 
 ## Changes
 
+- **1.2.0** – photo viewer and album covers. *View photo* in the item sheet opens pictures full-screen,
+  streamed inline from `/api/stream` (image MIME types, CSP header, Range support, encrypted pictures
+  decrypted on the fly); swipe / arrow buttons / keys / on-screen buttons move through the images of
+  the folder or search results, pinch and double-tap zoom, drag pans, the back button or X closes, the
+  top-bar button downloads, and undecodable formats explain themselves and point at Download. The
+  audio player now shows album art from `/api/cover`: the picture embedded in MP3 (ID3v2) / FLAC tags
+  first, otherwise an online lookup by artist/title (iTunes Search, Deezer fallback) with the query
+  taken from tags or the file name (`Artist - Title.mp3`), cached on disk (misses remembered for a
+  week, `refresh=1` re-checks), with the music-note icon kept as fallback. New `src/covers.js`.
+  Tests: 30 backend checks, 22 UI checks.
 - **1.1.0** – in-app streaming player: *Play video* / *Play audio* in the item sheet plays files
   directly from the drive without downloading them first, with the WebView's native controls, seeking
   and (for video) fullscreen; encrypted files are decrypted on the fly while the vault is unlocked.
@@ -234,7 +303,8 @@ docs/screenshots/                            README images
   (English fork), based on the original **"Xerife TeleDisco"** by **Xerife Tech**
   (youtube.com/@xerifetech). The reused modules in `app/src/main/assets/nodejs-project/src/`
   (`telegram.js`, `pastas.js`, `index-store.js`, `cifra.js`, `previas.js`, `flood-wait.js`,
-  `chave-local.js`) come from that project.
+  `chave-local.js`) come from that project; `src/covers.js` (album-art parsing and the online cover
+  lookup) was written for this Android companion.
 - This Android companion is an unofficial, separate piece of work: it is not presented as the original
   program, it is free, and it is not sold or bundled into paid packages. See [LICENSE](LICENSE) for the
   upstream terms of use (credit "Created by Xerife Tech" kept, no selling, no passing off modified
