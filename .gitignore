@@ -1,0 +1,29 @@
+# Gradle / Android build output
+.gradle/
+build/
+app/build/
+app/.cxx/
+.cxx/
+.kotlin/
+*.iml
+.idea/
+captures/
+
+# Local machine configuration (SDK path)
+local.properties
+
+# Signing keys and passwords: never commit these
+*.keystore
+*.jks
+keystore.properties
+
+# nodejs-mobile runtime fetched by scripts/fetch-nodejs-mobile.* (58-65 MB per ABI + Node headers)
+app/src/main/jniLibs/*/libnode.so
+app/src/main/cpp/libnode/
+
+# Bundled Node.js dependencies (package-lock.json is committed; Gradle runs `npm ci` when missing)
+app/src/main/assets/nodejs-project/node_modules/
+
+# Test output
+test/.out/
+*.log

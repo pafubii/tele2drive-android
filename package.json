@@ -1,0 +1,12 @@
+{
+  "name": "tele2drive-android",
+  "version": "1.0.1",
+  "private": true,
+  "description": "Unofficial Android companion app for Tele2Drive: browse, upload and download your Telegram drive from your phone.",
+  "license": "SEE LICENSE IN LICENSE",
+  "scripts": {
+    "test": "node test/test-all.js",
+    "test:ui:server": "node test/serve-ui.js",
+    "test:ui": "node test/ui-drive.js"
+  }
+}

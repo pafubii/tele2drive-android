@@ -1,0 +1,859 @@
+'use strict';
+// Tele2Drive companion engine for Android.
+// It reuses Tele2Drive's own Telegram/index/folder modules so the phone reads and writes the
+// very same private channels and index snapshot as the Windows app. There is no disk mount on
+// Android: the mobile app exposes the drive through a local HTTP API and a WebView UI instead.
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const QRCode = require('qrcode');
+const { IndexStore, norm, parentOf, baseOf, keyOf, tagParte, ehLixo } = require('./index-store');
+const { TelegramStorage, CHANNEL_MARK, ANON_MARK } = require('./telegram');
+const { Pastas } = require('./pastas');
+const { mesclarIndices, migrarCategorias, reconciliarMensagensPrincipal, nomeSeguro, PASTA_RAIZ } = require('./sync');
+const cifra = require('./cifra');
+
+const PART_SIZE = 1900 * 1024 * 1024; // same 1900 MiB part limit as src/webdav.js
+const VERSION = '1.0.0';
+const ENGINE_VERSION = '0.11.3';
+
+const comTempo = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('Telegram did not answer in time')), ms))]);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function normalizaTelefone(p) {
+  let s = String(p || '').trim();
+  let d = s.replace(/[^0-9]/g, '');
+  if (s.startsWith('00')) d = d.slice(2);
+  if (d.length < 8) throw new Error('Incomplete number. Include the country code, e.g. +1 555 000 0000');
+  return '+' + d;
+}
+
+class MobileEngine {
+  constructor({ dataDir, log }) {
+    this.dataDir = dataDir;
+    fs.mkdirSync(dataDir, { recursive: true });
+    this.configFile = path.join(dataDir, 'config.json');
+    this.logLines = [];
+    this.lastError = '';
+    this.user = null;
+    this.tg = null;
+    this.status = 'disconnected';
+    this.qr = null;
+    this.locked = false;
+    this.offline = false;
+    this.phone = '';
+    this.transfers = [];
+    this._transferSeq = 0;
+    this._stopping = false;
+    this._backupTimer = null;
+    this._backingUp = false;
+    this._fila = Promise.resolve();
+    this._resumeTimer = null;
+    this._qrCancel = null;
+    this._emitBound = null;
+
+    this.config = this._readConfig();
+    this.index = new IndexStore(path.join(dataDir, 'indice.json'));
+    this.pastas = new Pastas(this);
+    this.index.onChange = () => { this._scheduleBackup(); };
+
+    this._externalLog = typeof log === 'function' ? log : null;
+    if (this.config.session && this._api()) this.status = 'connecting';
+  }
+
+  // ---------- small helpers ----------
+  _logLocal(...a) {
+    const line = `[${new Date().toLocaleTimeString('en-US')}] ` + a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ');
+    this.logLines.push(line);
+    if (this.logLines.length > 250) this.logLines.shift();
+  }
+  log(...a) {
+    this._logLocal(...a);
+    if (this._externalLog) { try { this._externalLog(...a); } catch {} }
+  }
+
+  _readConfig() {
+    try { return JSON.parse(fs.readFileSync(this.configFile, 'utf8')) || {}; } catch { return {}; }
+  }
+  saveConfig() {
+    try {
+      const tmp = this.configFile + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(this.config, null, 2));
+      fs.renameSync(tmp, this.configFile);
+    } catch (e) { this._logLocal('Could not save config:', e.message); }
+  }
+  _api() {
+    if (this.config.apiId && this.config.apiHash) return { apiId: Number(this.config.apiId), apiHash: String(this.config.apiHash) };
+    return null;
+  }
+  _setError(e) {
+    this.lastError = (e && (e.errorMessage || e.message)) || String(e || 'Unknown error');
+    if (this.lastError) this.log('Error:', this.lastError);
+    return this.lastError;
+  }
+  _arqBase() { return path.join(this.dataDir, 'indice-base.json'); }
+  _lerBase() { try { return JSON.parse(fs.readFileSync(this._arqBase(), 'utf8')); } catch { return null; } }
+  _gravarBase(json) { try { fs.writeFileSync(this._arqBase(), JSON.stringify(json)); } catch {} }
+  _serial(fn) {
+    const r = this._fila.then(fn, fn);
+    this._fila = r.catch(() => {});
+    return r;
+  }
+  _ensureConnected() {
+    if (this.status !== 'connected' || !this.tg || !this.tg.peer) throw Object.assign(new Error('Connect to Telegram first.'), { status: 409 });
+  }
+  _vaultLocked() {
+    return !!(this.index.meta && this.index.meta.cifra && !(this.tg && this.tg.chave));
+  }
+
+  // ---------- config / app key ----------
+  async setApiKey(apiId, apiHash) {
+    const id = String(apiId || '').trim();
+    const hash = String(apiHash || '').trim().toLowerCase();
+    if (!/^\d{5,12}$/.test(id)) throw new Error('api_id must be 5 to 12 digits.');
+    if (!/^[0-9a-f]{32}$/.test(hash)) throw new Error('api_hash must be 32 hexadecimal characters (0-9, a-f).');
+    const changed = String(this.config.apiId || '') !== id || String(this.config.apiHash || '') !== hash;
+    if (changed && this.config.session) await this.logout();
+    this.config.apiId = id;
+    this.config.apiHash = hash;
+    this.saveConfig();
+    this.lastError = '';
+    return { apiId: id };
+  }
+
+  // ---------- login ----------
+  _newClient(session) {
+    if (this.tg) { this.tg.disconnect().catch(() => {}); }
+    const k = this._api();
+    if (!k) throw new Error('Telegram app key not configured.');
+    this.tg = new TelegramStorage({
+      apiId: k.apiId, apiHash: k.apiHash,
+      session: session === undefined ? this.config.session : session,
+      log: (line) => this._logLocal(line),
+      cacheDir: path.join(this.dataDir, 'previas'),
+    });
+    this.tg.index = this.index; // lets TelegramStorage refresh stale channel hashes in the index
+    this._carregarChave();
+  }
+  _carregarChave() {
+    if (!this.tg) return;
+    this.tg.chave = null;
+    if (!this.config.chaveCifra) return;
+    try {
+      const k = Buffer.from(this.config.chaveCifra, 'base64');
+      const cofre = this.index.meta && this.index.meta.cifra;
+      if (k.length === 32 && (!cofre || !cofre.id || cofre.id === cifra.idChave(k))) this.tg.chave = k;
+    } catch {}
+  }
+
+  async sendCode(phone) {
+    if (!this._api()) throw new Error('Enter your Telegram api_id and api_hash first.');
+    const tel = normalizaTelefone(phone);
+    this.cancelQr();
+    this.lastError = '';
+    this._newClient('');
+    this.status = 'connecting';
+    try {
+      await this.tg.connect();
+      const r = await this.tg.sendCode(tel);
+      this.phone = tel;
+      this.status = 'awaiting_code';
+      this.log('Login code sent to', tel, r.viaApp ? '(in the Telegram app)' : '(by SMS)');
+      return r;
+    } catch (e) {
+      this.status = 'disconnected';
+      throw e;
+    }
+  }
+
+  async signIn(code) {
+    if (!this.tg) throw new Error('Request a login code first.');
+    try {
+      const r = await this.tg.signIn(String(code || '').trim());
+      if (r.needPassword) { this.status = 'awaiting_password'; return r; }
+      await this._afterLogin();
+      return r;
+    } catch (e) {
+      if (this.status === 'awaiting_code') this.status = 'awaiting_code';
+      throw e;
+    }
+  }
+
+  async checkPassword(pw) {
+    if (!this.tg) throw new Error('Start the login again.');
+    await this.tg.checkPassword(String(pw || ''));
+    await this._afterLogin();
+    return { ok: true };
+  }
+
+  startQr() {
+    if (this._qrCancel) return;
+    if (!this._api()) throw new Error('Enter your Telegram api_id and api_hash first.');
+    const cancel = { cancelled: false };
+    this._qrCancel = cancel;
+    this.lastError = '';
+    this.status = 'awaiting_qr';
+    (async () => {
+      try {
+        this._newClient('');
+        await this.tg.connect();
+        const r = await this.tg.qrLogin(async (url, expires) => {
+          if (cancel.cancelled) return;
+          this.qr = { dataUrl: await QRCode.toDataURL(url, { margin: 1, width: 360, color: { dark: '#0b1b2b', light: '#ffffff' } }), expires };
+        }, cancel);
+        this.qr = null;
+        if (cancel.cancelled) return;
+        if (r.needPassword) { this.status = 'awaiting_password'; return; }
+        await this._afterLogin();
+      } catch (e) {
+        this.qr = null;
+        if (!cancel.cancelled) {
+          this._setError(e);
+          if (this.status === 'awaiting_qr') this.status = 'disconnected';
+        }
+      } finally {
+        if (this._qrCancel === cancel) this._qrCancel = null;
+      }
+    })();
+  }
+
+  cancelQr() {
+    const c = this._qrCancel;
+    if (!c) return;
+    c.cancelled = true;
+    if (c.wake) c.wake();
+    this._qrCancel = null;
+    this.qr = null;
+    if (this.status === 'awaiting_qr') this.status = 'disconnected';
+  }
+
+  /** Called at app start: reconnect silently with the saved session, retrying while offline. */
+  resume() {
+    if (!this._api() || !this.config.session) { this.status = 'disconnected'; return; }
+    this._stopping = false;
+    this.status = 'connecting';
+    this.offline = false;
+    clearTimeout(this._resumeTimer);
+    this._resumeLoop();
+  }
+
+  async _resumeLoop() {
+    let attempt = 0;
+    while (!this._stopping && this.status === 'connecting') {
+      try {
+        this._newClient();
+        await comTempo(this.tg.connect(), 25000);
+        const ok = await comTempo(this.tg.sessaoValida(), 25000);
+        if (this.status !== 'connecting') return;
+        if (ok === false) {
+          this.log('Telegram ended this session. Sign in again.');
+          this.config.session = '';
+          this.saveConfig();
+          this.status = 'disconnected';
+          this.offline = false;
+          return;
+        }
+        this.offline = false;
+        await this._afterLogin();
+        return;
+      } catch (e) {
+        if (this.status !== 'connecting' || this._stopping) return;
+        attempt++;
+        this.offline = true;
+        this._logLocal(`No connection to Telegram (${e.errorMessage || e.message}). Retrying...`);
+        await sleep(Math.min(5 * attempt, 30) * 1000);
+      }
+    }
+  }
+
+  stopResume() {
+    this._stopping = true;
+    clearTimeout(this._resumeTimer);
+    if (this.status === 'connecting') this.status = 'disconnected';
+    if (this.tg) this.tg.disconnect().catch(() => {});
+  }
+
+  async _afterLogin() {
+    this.qr = null;
+    this.phone = '';
+    this.offline = false;
+    this.lastError = '';
+    this.config.session = this.tg.sessionString();
+    this.user = await comTempo(this.tg.me(), 30000);
+    this.log('Signed in as', this.user.name || this.user.phone);
+    const ch = await comTempo(this.tg.ensureChannel(this.config.channel), 60000);
+    this.log(ch.created ? `Private channel created: ${ch.title}` : `Using channel: ${ch.title || (this.config.channel && this.config.channel.title)}`);
+    this.config.channel = { id: ch.id, hash: ch.hash, title: ch.title || (this.config.channel && this.config.channel.title) || 'Tele2Drive' };
+    this.saveConfig();
+    await this._loadIndex(!!ch.created);
+    this._carregarChave();
+    if (this.index.meta.cifra && this.tg.chave) this.locked = false;
+    else if (this.index.meta.cifra && !this.tg.chave) this.locked = true;
+    else this.locked = false;
+    this.status = 'connected';
+    this._startTimers();
+  }
+
+  // ---------- index restore / sync ----------
+  async _loadIndex(fresh) {
+    let hasLocal = this.index.load();
+    if (hasLocal && this.index.stats().files === 0 && this.index.stats().dirs === 0) {
+      const base = this._lerBase();
+      if (base && ((base.nodes || []).length > 1)) {
+        this.index.fromJSON(base);
+        this.log('Index was empty: restored from the local backup.');
+      } else hasLocal = false;
+    }
+    if (fresh) { if (!hasLocal) { this.index.saveNow(); this._gravarBase(this.index.toJSON()); } return; }
+    try {
+      const remoto = await comTempo(this.tg.findLatestIndex(hasLocal ? this.config.lastBackupMsgId : null), 90000);
+      if (remoto && !remoto.igual) {
+        if (!hasLocal && remoto.cifrado) {
+          this.locked = true;
+          if (remoto.vault && JSON.stringify(this.index.meta.cifra) !== JSON.stringify(remoto.vault)) {
+            this.index.meta.cifra = remoto.vault;
+            this.index.saveNow();
+          }
+          this.log('Index snapshot in the channel is encrypted. Enter the encryption password to open it.');
+        } else if (!hasLocal && remoto.data) {
+          this.index.fromJSON(remoto.data);
+          this.index.saveNow();
+          this._gravarBase(remoto.data);
+          this.config.lastBackupMsgId = remoto.msgId;
+          this.saveConfig();
+          this.log(`Index restored from Telegram (${this.index.stats().files} files).`);
+        } else if (hasLocal) {
+          await this._aplicarRemoto(remoto);
+        }
+      } else if (!hasLocal) {
+        // No snapshot yet: keep whatever the base/local has (fresh drive).
+        this.index.saveNow();
+      }
+    } catch (e) { this.log('Could not read the index from the channel:', e.message); }
+    migrarCategorias(this.index, this.log);
+    this.log(`Index: ${this.index.stats().files} files, ${this.index.stats().dirs} folders.`);
+  }
+
+  /** Merge the channel snapshot with this phone's index (same three-way merge as the desktop app). */
+  async _aplicarRemoto(remoto) {
+    if (remoto.cifrado || !remoto.data) {
+      this.locked = true;
+      if (remoto.vault && JSON.stringify(this.index.meta.cifra) !== JSON.stringify(remoto.vault)) {
+        this.index.meta.cifra = remoto.vault;
+        this.index.saveNow();
+      }
+      this.log('Index snapshot in the channel is encrypted: unlock the vault to merge it.');
+      return;
+    }
+    if (this.config.lastBackupMsgId && remoto.msgId <= this.config.lastBackupMsgId) return;
+    this.locked = false;
+    const { json, igualAoRemoto } = mesclarIndices(this._lerBase(), this.index.toJSON(), remoto.data);
+    this.index.fromJSON(json);
+    this.index.saveNow();
+    this._gravarBase(remoto.data);
+    this.config.lastBackupMsgId = remoto.msgId;
+    this.saveConfig();
+    this._carregarChave();
+    if (!igualAoRemoto) this.index.changed(); // send the merged version back to Telegram
+    this.log('Changes from Telegram applied.');
+  }
+
+  buscarMudancas() {
+    return this._serial(async () => {
+      this._ensureConnected();
+      const remoto = await this.tg.findLatestIndex(this.config.lastBackupMsgId);
+      if (!remoto || remoto.igual) return false;
+      await this._aplicarRemoto(remoto);
+      return true;
+    });
+  }
+
+  /** Manual refresh: pull index changes, then import files/folders from the folder channels. */
+  async refreshAll() {
+    return this._serial(async () => {
+      this._ensureConnected();
+      const remoto = await this.tg.findLatestIndex(this.config.lastBackupMsgId);
+      if (remoto && !remoto.igual) await this._aplicarRemoto(remoto);
+      if (this.locked) return { locked: true };
+      let imported = 0;
+      try {
+        await this.pastas.detectar();
+        imported = await this.pastas.importar();
+        await this.pastas.processarPendentes();
+      } catch (e) {
+        this.log('Folder refresh finished with an error:', e.errorMessage || e.message);
+      }
+      this.index.saveNow();
+      this.log(`Refresh finished (${imported} new file(s) imported from folder channels).`);
+      return { imported };
+    });
+  }
+
+  // ---------- background sync (like the desktop app's automatic cycles) ----------
+  _startTimers() {
+    if (this._syncTimer) return;
+    this._syncTimer = setInterval(() => { this._autoSync().catch(() => {}); }, 45000);
+    this._foldersTimer = setInterval(() => { this._autoFolders().catch(() => {}); }, 150000);
+    if (this._syncTimer.unref) this._syncTimer.unref();
+    if (this._foldersTimer.unref) this._foldersTimer.unref();
+  }
+  _stopTimers() {
+    clearInterval(this._syncTimer); this._syncTimer = null;
+    clearInterval(this._foldersTimer); this._foldersTimer = null;
+  }
+  _busyTransfer() {
+    return this.transfers.some((t) => t.status === 'active');
+  }
+  async _autoSync() {
+    if (this.status !== 'connected' || this.locked || this._backingUp || !this.tg || !this.tg.peer) return;
+    if (this._busyTransfer()) return;
+    try { await this.buscarMudancas(); }
+    catch (e) { this._logLocal('Auto-sync check failed:', e.errorMessage || e.message); }
+  }
+  async _autoFolders() {
+    if (this.status !== 'connected' || this.locked || this._backingUp || !this.tg || !this.tg.peer) return;
+    if (this._busyTransfer()) return;
+    try {
+      await this._serial(async () => {
+        if (this.status !== 'connected' || this.locked || this._busyTransfer()) return;
+        await this.pastas.processarPendentes();
+        await this.pastas.detectar();
+        await this.pastas.importar();
+        this.index.saveNow();
+      });
+    } catch (e) { this._logLocal('Folder auto-sync failed:', e.errorMessage || e.message); }
+  }
+
+  // ---------- index backup ----------
+  _scheduleBackup(ms) {
+    if (this._backupTimer) return;
+    this._backupTimer = setTimeout(() => {
+      this._backupTimer = null;
+      this.backupNow().catch((e) => this.log('Index backup failed:', e.errorMessage || e.message));
+    }, ms === undefined ? 6000 : ms);
+    if (this._backupTimer.unref) this._backupTimer.unref();
+  }
+
+  backupNow() {
+    if (this._backingUp || this.status !== 'connected' || !this.tg || !this.tg.peer || this.locked) return Promise.resolve();
+    this._backingUp = true;
+    return this._serial(async () => {
+      if (this.status !== 'connected' || !this.tg || !this.tg.peer || this.locked) return;
+      try {
+        const remoto = await this.tg.findLatestIndex(this.config.lastBackupMsgId);
+        if (remoto && !remoto.igual) await this._aplicarRemoto(remoto);
+      } catch (e) { this.log('Could not check the channel index:', e.message); }
+      if (this.locked || !this.tg.chave && this.index.meta && this.index.meta.cifra) return;
+      const old = this.config.lastBackupMsgId;
+      const json = this.index.toJSON();
+      const id = await this.tg.backupIndex(json);
+      if (!id) return;
+      if (this._backupTimer) { clearTimeout(this._backupTimer); this._backupTimer = null; }
+      this.config.lastBackupMsgId = id;
+      this.saveConfig();
+      this._gravarBase(json);
+      if (old && old !== id) await this.tg.deleteMessages([old]).catch(() => {});
+      this.log('Index saved to Telegram (rev', this.index.rev + ').');
+    }).finally(() => { this._backingUp = false; });
+  }
+
+  async flushBackups() {
+    try { this.index.saveNow(); } catch {}
+    if (this._backupTimer) { clearTimeout(this._backupTimer); this._backupTimer = null; }
+    await this.backupNow().catch(() => {});
+  }
+
+  // ---------- vault (Tele2Drive encryption) ----------
+  unlockVault(password) {
+    return this._serial(async () => {
+      const cofre = (this.index.meta && this.index.meta.cifra) || null;
+      if (!cofre) throw new Error('This drive does not use encryption.');
+      let k;
+      try { k = cifra.abrirCofre(cofre, String(password || '')); }
+      catch (e) { throw new Error('Wrong encryption password.'); }
+      this.config.chaveCifra = k.toString('base64');
+      this.saveConfig();
+      if (this.tg) this.tg.chave = k;
+      this.locked = false;
+      if (this.status === 'connected' && this.tg) {
+        await this._loadIndex(false);
+        if (this.index.meta.cifra && !this.tg.chave) this.tg.chave = k;
+      }
+      this.log('Encryption unlocked.');
+      return { ok: true };
+    });
+  }
+
+  lockVault() {
+    this.config.chaveCifra = '';
+    this.saveConfig();
+    if (this.tg) this.tg.chave = null;
+    this.locked = !!this.index.meta.cifra;
+    this.log('Encryption locked.');
+  }
+
+  // ---------- listing / browsing ----------
+  breadcrumbs(p) {
+    const n = norm(p);
+    const segs = n.split('/').filter(Boolean);
+    const out = [{ name: 'Tele2Drive', path: '/' }];
+    let cur = '';
+    for (const s of segs) { cur += '/' + s; out.push({ name: s, path: cur }); }
+    return out;
+  }
+
+  list(p) {
+    const n = norm(p || '/');
+    const node = this.index.get(n);
+    if (!node) throw Object.assign(new Error('Folder not found.'), { status: 404 });
+    if (node.type !== 'dir') throw Object.assign(new Error('Not a folder.'), { status: 400 });
+    const items = this.index.list(n).map((c) => {
+      const nome = baseOf(c.path);
+      const item = { name: nome, path: c.path, type: c.type, size: c.size || 0, mtime: c.mtime || 0, ctime: c.ctime || 0 };
+      if (c.type === 'file') {
+        item.parts = (c.parts || []).length;
+        item.encrypted = !!(c.parts || []).some((pt) => pt && pt.cx);
+        item.empty = (c.parts || []).length === 0;
+      } else {
+        item.children = this.index.list(c.path).length;
+      }
+      return item;
+    }).filter((c) => c.name && !ehLixo(c.path));
+    items.sort((a, b) => (a.type === b.type ? 0 : a.type === 'dir' ? -1 : 1) || a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+    return { path: node.path === '/' ? '/' : node.path, breadcrumbs: this.breadcrumbs(n), items, stats: this.index.stats() };
+  }
+
+  search(q) {
+    const needle = String(q || '').trim().toLowerCase();
+    if (needle.length < 2) return { items: [] };
+    const out = [];
+    const stats = this.index.stats();
+    for (const n of this.index.nodes.values()) {
+      if (n.path === '/' || !baseOf(n.path).toLowerCase().includes(needle)) continue;
+      out.push({ name: baseOf(n.path), path: n.path, type: n.type, size: n.size || 0, mtime: n.mtime || 0 });
+      if (out.length >= 150) break;
+    }
+    out.sort((a, b) => (a.type === b.type ? 0 : a.type === 'dir' ? -1 : 1) || a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+    return { items: out, stats };
+  }
+
+  // ---------- mutations ----------
+  _cleanName(name) {
+    const bad = (msg) => Object.assign(new Error(msg), { status: 400 });
+    const raw = String(name == null ? '' : name).trim();
+    if (!raw) throw bad('Invalid name.');
+    if (/[\\/:*?"<>|\x00-\x1f]/.test(raw)) throw bad('Names cannot contain \\ / : * ? " < > | or control characters.');
+    if (/^\.+$/.test(raw)) throw bad('Invalid name.');
+    const n = nomeSeguro(raw, '');
+    if (!n || n === '.' || n === '..') throw bad('Invalid name.');
+    return n;
+  }
+
+  async createFolder(parent, name) {
+    this._ensureConnected();
+    const par = norm(parent || '/');
+    if (!this.index.get(par) || this.index.get(par).type !== 'dir') throw new Error('Parent folder not found.');
+    const clean = this._cleanName(name);
+    const p = norm(par + '/' + clean);
+    if (this.index.get(p)) throw new Error('An item with that name already exists.');
+    this.index.mkdir(p);
+    this.index.saveNow();
+    this.pastas.aoCriarPasta(p);
+    this.log('Folder created:', p);
+    return { path: p };
+  }
+
+  async rename(p, newName) {
+    this._ensureConnected();
+    const src = norm(p);
+    const node = this.index.get(src);
+    if (!node) throw new Error('Item not found.');
+    if (src === '/') throw new Error('Cannot rename the drive root.');
+    const clean = this._cleanName(newName);
+    const dest = norm(parentOf(src) + '/' + clean);
+    if (keyOf(dest) === keyOf(src)) return { path: node.path };
+    const other = this.index.get(dest);
+    if (other) throw new Error('An item with that name already exists.');
+    this.index.move(src, dest, false);
+    this.pastas.aoMover(src, dest, false);
+    this.index.saveNow();
+    this.log('Renamed:', src, '→', dest);
+    this._scheduleBackup(3000);
+    return { path: dest };
+  }
+
+  async _deleteOrphans(parts) {
+    if (!parts || !parts.length || !this.tg) return;
+    const used = this.index.usedTags();
+    const groups = new Map();
+    for (const x of parts) {
+      if (x.chat && !x.dono) continue; // never delete messages from imported conversations
+      if (used.has(tagParte(x))) continue;
+      const k = x.chat ? JSON.stringify(x.chat) : '';
+      if (!groups.has(k)) groups.set(k, new Set());
+      groups.get(k).add(x.msgId);
+    }
+    for (const [k, ids] of groups) {
+      try { await this.tg.deleteMessages([...ids], k ? JSON.parse(k) : null); }
+      catch (e) { this.log('Could not delete old Telegram messages:', e.errorMessage || e.message); }
+    }
+  }
+  async apagarOrfas(partes) { return this._deleteOrphans(partes); }
+
+  async remove(p) {
+    this._ensureConnected();
+    const src = norm(p);
+    if (src === '/') throw new Error('Cannot delete the drive root.');
+    if (!this.index.get(src)) throw new Error('Item not found.');
+    const keep = this.pastas.antesDeApagar(src); // whole folder channel: take it off the drive, keep files on Telegram
+    const removed = this.index.remove(src);
+    this.index.saveNow();
+    if (!keep) await this._deleteOrphans(removed);
+    this.log('Removed:', src);
+    this._scheduleBackup(3000);
+    return { ok: true, keptOnTelegram: !!keep };
+  }
+
+  listRemovedFolders() {
+    return this.pastas.lista().filter((e) => e.off);
+  }
+  restoreFolder(chave) {
+    this._ensureConnected();
+    const e = this.pastas.reativar(chave);
+    this.index.saveNow();
+    this._scheduleBackup(3000);
+    this.log(`Folder ${e.path} restored to the drive.`);
+    // Like the desktop app, rescan the folder channels in the background so the files stored in
+    // the restored channel come back into the index.
+    this.refreshAll().catch((x) => this.log('Folder rescan failed:', x.errorMessage || x.message));
+    return { ok: true, path: e.path };
+  }
+
+  // ---------- transfers ----------
+  _newTransfer(type, name, p, total) {
+    const t = { id: String(++this._transferSeq), type, name, path: p, done: 0, total: total || 0, status: 'active', error: '', startedAt: Date.now(), finishedAt: 0 };
+    this.transfers.unshift(t);
+    if (this.transfers.length > 40) this.transfers.length = 40;
+    return t;
+  }
+  dismissTransfer(id) {
+    const i = this.transfers.findIndex((t) => t.id === String(id));
+    if (i >= 0 && this.transfers[i].status !== 'active') { this.transfers.splice(i, 1); return true; }
+    return false;
+  }
+
+  /**
+   * Upload a stream (the HTTP request body) to the right channel and add it to the index.
+   * Streams directly to Telegram in 512 KB pieces through TelegramStorage.novoEnvio, splitting
+   * files above 1900 MiB into parts exactly like the desktop WebDAV layer does.
+   */
+  async uploadStream(req, folder, rawName, sizeHint) {
+    this._ensureConnected();
+    if (this._vaultLocked()) throw Object.assign(new Error('Encryption is locked. Unlock it in Settings before uploading.'), { status: 403 });
+    const dir = norm(folder || '/');
+    const parent = this.index.get(dir);
+    if (!parent || parent.type !== 'dir') throw Object.assign(new Error('Upload folder not found.'), { status: 409 });
+    const name = this._cleanName(rawName);
+    let p = norm(dir + '/' + name);
+    let existing = this.index.get(p);
+    if (existing && existing.type === 'dir') throw Object.assign(new Error('A folder with that name already exists.'), { status: 409 });
+    if (existing && existing.type === 'file') {
+      // Replace, like copying over a file on the desktop drive. Keep the original casing.
+      p = existing.path;
+    }
+    const total = Number.isFinite(Number(sizeHint)) && Number(sizeHint) >= 0 ? Number(sizeHint) : null;
+    const nPartes = total !== null ? Math.max(1, Math.ceil(total / PART_SIZE)) : null;
+    const chave = this.tg.chave || null;
+    const t = this._newTransfer('upload', baseOf(p), p, total || 0);
+    const parts = [];
+    let envio = null;
+    let noEnvio = 0;
+    let sentBefore = 0;
+    let partStart = 0;
+    let ref = null;
+    let finished = false;
+    let clientGone = false;
+    // 'close' also fires after a fully received request; req.complete tells a real disconnect apart.
+    const onClose = () => { if (!finished && !req.complete) { clientGone = true; if (envio) envio.cancelar(); } };
+    req.on('aborted', onClose);
+    req.on('close', onClose);
+
+    const EXT = ['jpg', 'png', 'webp', 'mp4', 'webm', 'm4a', 'pdf', 'zip', 'dat', 'bin'];
+    const openPart = () => {
+      const i = parts.length;
+      const tam = total !== null ? Math.min(PART_SIZE, total - i * PART_SIZE) : null;
+      const multi = nPartes === null ? null : nPartes > 1;
+      const tgName = chave
+        ? `${crypto.randomBytes(8).toString('hex')}.${EXT[crypto.randomBytes(1)[0] % EXT.length]}`
+        : (multi || (multi === null && i > 0) ? `${baseOf(p)}.parte${String(i + 1).padStart(3, '0')}` : baseOf(p));
+      envio = this.tg.novoEnvio({
+        nome: tgName, tamanho: tam, ref, cifrar: chave,
+        onProgress: (n) => {
+          t.done = sentBefore + n;
+          if (!t.total && envio && envio.recebido) t.total = 0;
+        },
+      });
+      noEnvio = 0;
+      partStart = Date.now();
+    };
+    const closePart = async () => {
+      const i = parts.length;
+      const caption = chave ? '🔒' : `📁 ${p}${nPartes > 1 || (nPartes === null && i > 0) ? ` (part ${i + 1}${nPartes ? '/' + nPartes : ''})` : ''}`;
+      const r = await envio.concluir(caption);
+      sentBefore += r.size;
+      const x = ref ? { msgId: r.msgId, size: r.size, chat: ref, dono: true } : { msgId: r.msgId, size: r.size };
+      if (r.cx) x.cx = r.cx;
+      parts.push(x);
+      envio = null;
+    };
+
+    try {
+      ref = await this.pastas.canalPara(p);
+      for await (let chunk of req) {
+        if (clientGone) break;
+        while (chunk.length) {
+          if (!envio) openPart();
+          const take = Math.min(chunk.length, PART_SIZE - noEnvio);
+          await envio.escrever(chunk.subarray(0, take));
+          noEnvio += take;
+          chunk = chunk.subarray(take);
+          if (noEnvio >= PART_SIZE) await closePart();
+        }
+      }
+      if (clientGone || req.aborted) { const e = new Error('Upload cancelled'); e.cancelled = true; throw e; }
+      if (envio && noEnvio > 0) await closePart();
+      finished = true;
+      const recebido = parts.reduce((a, x) => a + x.size, 0);
+      if (total !== null && recebido !== total) throw new Error(`Incomplete upload (${recebido} of ${total} bytes)`);
+      if (!recebido) {
+        // Empty files are represented in the index without a Telegram message (same as the desktop drive).
+        const oldEmpty = this.index.putFile(p, { size: 0, parts: [], mtime: Date.now() });
+        await this._deleteOrphans(oldEmpty);
+      } else {
+        const old = this.index.putFile(p, { size: recebido, parts, mtime: Date.now() });
+        await this._deleteOrphans(old);
+      }
+      this.index.saveNow();
+      t.done = recebido; t.total = recebido; t.status = 'done'; t.finishedAt = Date.now();
+      this.log(`Uploaded to Telegram: ${p} (${(recebido / 1048576).toFixed(1)} MB).`);
+      this._scheduleBackup(3000);
+      return { ok: true, path: p, size: recebido, replaced: !!(existing && existing.type === 'file') };
+    } catch (e) {
+      finished = true;
+      if (envio) envio.cancelar();
+      if (parts.length) this.tg.deleteMessages(parts.map((x) => x.msgId), ref).catch(() => {});
+      t.status = e.cancelled ? 'cancelled' : 'error';
+      t.error = e.errorMessage || e.message;
+      t.finishedAt = Date.now();
+      if (!e.cancelled) this.log('Upload failed:', baseOf(p), '-', t.error);
+      throw e;
+    } finally {
+      req.removeListener('close', onClose);
+      req.removeListener('aborted', onClose);
+    }
+  }
+
+  /** Stream a file (joining parts and decrypting if needed) for the DownloadManager. */
+  async streamFile(p, req, res) {
+    this._ensureConnected();
+    const src = norm(p);
+    const node = this.index.get(src);
+    if (!node) throw Object.assign(new Error('File not found.'), { status: 404 });
+    if (node.type !== 'file') throw Object.assign(new Error('Not a file.'), { status: 400 });
+    const needKey = (node.parts || []).some((pt) => pt && pt.cx);
+    if (needKey && !(this.tg && this.tg.chave)) throw Object.assign(new Error('This file is encrypted. Unlock encryption in Settings first.'), { status: 403 });
+    if (this._vaultLocked() && !needKey) throw Object.assign(new Error('Encryption is locked. Unlock it in Settings first.'), { status: 403 });
+    const name = baseOf(node.path);
+    const ascii = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\\r\n]/g, '_');
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(node.size || 0),
+      'Content-Disposition': `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    if (!node.size) { res.end(); return; }
+    const t = this._newTransfer('download', name, node.path, node.size);
+    let aborted = false;
+    const onClose = () => { if (!res.writableEnded) aborted = true; };
+    res.on('close', onClose);
+    try {
+      for (const part of node.parts || []) {
+        if (aborted) break;
+        const end = Math.max((part.size || 0) - 1, -1);
+        if (end < 0) continue;
+        for await (const buf of this.tg.readRange(part, 0, end)) {
+          if (aborted) break;
+          t.done += buf.length;
+          if (!res.write(buf)) await new Promise((r) => { res.once('drain', r); res.once('close', r); });
+        }
+      }
+      if (!aborted) { res.end(); t.status = 'done'; t.finishedAt = Date.now(); }
+      else { t.status = 'cancelled'; t.finishedAt = Date.now(); }
+    } catch (e) {
+      t.status = 'error'; t.error = e.errorMessage || e.message; t.finishedAt = Date.now();
+      this.log('Download failed:', name, '-', t.error);
+      try { res.destroy(e); } catch {}
+      throw e;
+    } finally {
+      res.removeListener('close', onClose);
+    }
+  }
+
+  // ---------- logout / shutdown ----------
+  async logout() {
+    this.cancelQr();
+    this._stopTimers();
+    if (this.status === 'connected') await this.flushBackups().catch(() => {});
+    this.stopResume();
+    try { if (this.tg) { await this.tg.connect().catch(() => {}); await this.tg.logout(); await this.tg.disconnect(); } } catch {}
+    this.config.session = '';
+    this.config.channel = null;
+    this.config.lastBackupMsgId = null;
+    this.config.chaveCifra = '';
+    this.saveConfig();
+    if (this.tg) this.tg.chave = null;
+    try { fs.rmSync(path.join(this.dataDir, 'indice.json'), { force: true }); } catch {}
+    try { fs.rmSync(this._arqBase(), { force: true }); } catch {}
+    this.index._reset();
+    this.user = null; this.locked = false; this.qr = null; this.status = 'disconnected'; this.offline = false;
+    this.lastError = '';
+    this.log('Signed out.');
+  }
+
+  async shutdown() {
+    this._stopping = true;
+    this._stopTimers();
+    clearTimeout(this._resumeTimer);
+    await this.flushBackups().catch(() => {});
+    try { this.index.saveNow(); } catch {}
+    if (this.tg) await this.tg.disconnect().catch(() => {});
+  }
+
+  // ---------- UI state ----------
+  state() {
+    const s = this.index.stats();
+    const cofre = this.index.meta && this.index.meta.cifra;
+    return {
+      version: VERSION,
+      engineVersion: ENGINE_VERSION,
+      status: this.status,
+      offline: this.offline,
+      user: this.user,
+      hasApi: !!this._api(),
+      apiId: this.config.apiId ? String(this.config.apiId) : '',
+      phone: this.phone,
+      channel: this.config.channel ? { title: this.config.channel.title || 'Tele2Drive' } : null,
+      qr: this.qr,
+      locked: !!this.locked || this._vaultLocked(),
+      vault: { exists: !!cofre, unlocked: !!(this.tg && this.tg.chave), enabled: !!(this.tg && this.tg.chave) && !!(cofre) },
+      stats: s,
+      transfers: this.transfers.slice(0, 20),
+      logs: this.logLines.slice(-60),
+      lastError: this.lastError,
+      remotos: this.listRemovedFolders(),
+    };
+  }
+}
+
+module.exports = { MobileEngine, normalizaTelefone, PART_SIZE };

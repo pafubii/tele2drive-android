@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1">
+  <meta name="theme-color" content="#07111d">
+  <meta name="color-scheme" content="dark">
+  <title>Tele2Drive</title>
+  <link rel="icon" href="/icon.png">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<!-- ───────────── Authentication / first run ───────────── -->
+<section id="authScreen" class="screen auth hidden" aria-label="Sign in">
+  <div class="auth-glow g1"></div><div class="auth-glow g2"></div>
+  <main class="auth-wrap">
+    <header class="brand">
+      <img src="/icon.png" alt="" class="brand-icon" width="64" height="64">
+      <div>
+        <h1>Tele2Drive</h1>
+        <p>Your Telegram, as a drive.</p>
+      </div>
+    </header>
+    <div id="authCard" class="card auth-card"></div>
+    <p class="auth-foot">Android companion for the open-source <b>Tele2Drive</b> project.<br>Not affiliated with Telegram.</p>
+  </main>
+</section>
+
+<!-- ───────────── Main app ───────────── -->
+<section id="appScreen" class="screen app hidden" aria-label="Tele2Drive">
+  <header class="appbar">
+    <div class="appbar-brand">
+      <img src="/icon.png" alt="" width="34" height="34">
+      <div>
+        <strong>Tele2Drive</strong>
+        <span id="statusChip" class="status-chip"><i></i><span id="statusText">Online</span></span>
+      </div>
+    </div>
+    <button id="profileBtn" class="avatar" aria-label="Account">T</button>
+  </header>
+
+  <main id="mainScroll" class="scroll">
+    <!-- Files -->
+    <section id="viewFiles" class="view">
+      <div class="hero">
+        <div class="hero-top">
+          <div>
+            <span class="hero-label">Stored in Telegram</span>
+            <strong id="heroBytes">0 B</strong>
+          </div>
+          <div class="hero-art" aria-hidden="true">
+            <svg viewBox="0 0 120 80" fill="none"><ellipse cx="60" cy="66" rx="46" ry="8" fill="rgba(0,0,0,.18)"/><rect x="26" y="24" width="68" height="38" rx="9" fill="rgba(255,255,255,.92)"/><rect x="38" y="36" width="44" height="5" rx="2.5" fill="#1b8fd6"/><circle cx="42" cy="51" r="3" fill="#33c9a0"/><path d="M60 6v20m0-20l-7 7m7-7l7 7" stroke="white" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/><path d="M46 43h28" stroke="rgba(27,143,214,.25)" stroke-width="5" stroke-linecap="round"/></svg>
+          </div>
+        </div>
+        <div class="hero-stats">
+          <span><b id="heroFiles">0</b> files</span>
+          <span><b id="heroFolders">0</b> folders</span>
+          <span id="heroChannel" class="hero-channel">Tele2Drive</span>
+        </div>
+      </div>
+
+      <!-- Vault locked gate -->
+      <div id="lockGate" class="card lock-gate hidden">
+        <div class="lock-badge" id="lockBadge"></div>
+        <h2>Encryption is locked</h2>
+        <p>This drive uses Tele2Drive encryption. Enter the encryption password to see your files. Without it, encrypted files cannot be opened by anyone.</p>
+        <form id="inlineUnlockForm" autocomplete="off">
+          <div class="field">
+            <input id="inlineVaultPassword" type="password" placeholder="Encryption password" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+            <button type="button" class="eye" data-eye="inlineVaultPassword" aria-label="Show password"></button>
+          </div>
+          <button class="btn primary block" type="submit">Unlock drive</button>
+        </form>
+      </div>
+
+      <div id="filesArea">
+        <div class="searchbar">
+          <span class="search-ic" id="searchIcon"></span>
+          <input id="searchInput" type="search" placeholder="Search your drive" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
+          <button id="searchClear" class="icon-btn sm hidden" aria-label="Clear search"></button>
+        </div>
+
+        <div class="toolbar">
+          <button id="upBtn" class="up-btn hidden" aria-label="Go up one folder"></button>
+          <nav id="crumbs" class="crumbs" aria-label="Folder path"></nav>
+          <span id="itemCount" class="item-count"></span>
+        </div>
+
+        <div id="searchInfo" class="search-info hidden"></div>
+        <div id="fileList" class="file-list"></div>
+
+        <div id="emptyState" class="empty hidden">
+          <div class="empty-art" id="emptyArt"></div>
+          <h3>This folder is empty</h3>
+          <p>Upload a file or create a folder. Everything is stored in your own private Telegram channel.</p>
+          <div class="empty-actions">
+            <button class="btn primary" id="emptyUploadBtn"><span class="btn-ic" id="emptyUploadIcon"></span>Upload files</button>
+            <button class="btn ghost" id="emptyFolderBtn"><span class="btn-ic" id="emptyFolderIcon"></span>New folder</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Transfers -->
+    <section id="viewTransfers" class="view hidden">
+      <div class="section-head">
+        <div>
+          <h2>Transfers</h2>
+          <p>Uploads and downloads in this session.</p>
+        </div>
+        <button id="transfersRefresh" class="icon-btn" aria-label="Refresh transfers"></button>
+      </div>
+      <div id="transfersContent"></div>
+    </section>
+
+    <!-- Settings -->
+    <section id="viewSettings" class="view hidden">
+      <div class="section-head">
+        <div>
+          <h2>Settings</h2>
+          <p>Account, encryption and connection.</p>
+        </div>
+      </div>
+      <div id="settingsContent"></div>
+    </section>
+  </main>
+
+  <div id="uploadMini" class="upload-mini hidden" role="status">
+    <span class="upload-mini-spin"></span>
+    <span id="uploadMiniText">Uploading…</span>
+  </div>
+
+  <nav class="bottom-nav" aria-label="Main navigation">
+    <button class="nav-btn active" data-view="files"><span class="nav-ic" data-ic="folder"></span><span>Files</span></button>
+    <button class="nav-btn" data-view="transfers"><span class="nav-ic" data-ic="transfer"></span><span>Transfers</span><i id="transferDot" class="nav-dot hidden"></i></button>
+    <button class="nav-btn" data-view="settings"><span class="nav-ic" data-ic="settings"></span><span>Settings</span></button>
+  </nav>
+
+  <button id="fab" class="fab" aria-label="Add files or folder"><span id="fabIcon"></span></button>
+  <input id="fileInput" type="file" multiple hidden>
+</section>
+
+<!-- Bottom sheet -->
+<div id="sheetOverlay" class="overlay sheet-overlay hidden">
+  <div id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+    <div class="sheet-grip"></div>
+    <div class="sheet-head"><h3 id="sheetTitle"></h3><p id="sheetSub"></p></div>
+    <div id="sheetItems" class="sheet-items"></div>
+    <button class="btn ghost block sheet-cancel" id="sheetCancel">Cancel</button>
+  </div>
+</div>
+
+<!-- Modal (prompt / confirm) -->
+<div id="modalOverlay" class="overlay modal-overlay hidden">
+  <div id="modal" class="modal" role="dialog" aria-modal="true">
+    <div id="modalIcon" class="modal-icon"></div>
+    <h3 id="modalTitle"></h3>
+    <p id="modalText"></p>
+    <div id="modalField" class="field hidden">
+      <input id="modalInput" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <button type="button" class="eye hidden" id="modalEye" aria-label="Show password"></button>
+    </div>
+    <div id="modalError" class="modal-error hidden"></div>
+    <div class="modal-actions">
+      <button id="modalCancel" class="btn ghost">Cancel</button>
+      <button id="modalOk" class="btn primary">OK</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+<div id="busyOverlay" class="busy hidden"><span class="spinner"></span><span id="busyText">Working…</span></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

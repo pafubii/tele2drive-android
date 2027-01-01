@@ -1,0 +1,136 @@
+plugins {
+    id 'com.android.application'
+}
+
+// Release signing is optional and never committed. Configure it in keystore.properties at the
+// project root (git-ignored, see README "Signing") or with the environment variables
+// T2D_KEYSTORE, T2D_STORE_PASSWORD, T2D_KEY_ALIAS, T2D_KEY_PASSWORD.
+// Without a keystore, assembleRelease still builds an (unsigned) app-release-unsigned.apk.
+def signingProps = new Properties()
+def signingPropsFile = rootProject.file('keystore.properties')
+if (signingPropsFile.exists()) {
+    signingPropsFile.withInputStream { signingProps.load(it) }
+}
+def ksPath = signingProps.getProperty('storeFile') ?: System.getenv('T2D_KEYSTORE')
+def ksStorePassword = signingProps.getProperty('storePassword') ?: System.getenv('T2D_STORE_PASSWORD')
+def ksKeyAlias = signingProps.getProperty('keyAlias') ?: System.getenv('T2D_KEY_ALIAS')
+def ksKeyPassword = signingProps.getProperty('keyPassword') ?: System.getenv('T2D_KEY_PASSWORD')
+def releaseKeystore = ksPath ? rootProject.file(ksPath) : null
+def hasReleaseKeystore = releaseKeystore != null && releaseKeystore.exists() && ksStorePassword && ksKeyAlias && ksKeyPassword
+
+android {
+    namespace 'com.freecode.tele2drive'
+    compileSdk 36
+    ndkVersion '27.3.13750724'
+
+    defaultConfig {
+        applicationId 'com.freecode.tele2drive'
+        minSdk 26
+        targetSdk 34
+        versionCode 2
+        versionName '1.0.1'
+
+        ndk {
+            // Same ABIs as the nodejs-mobile v18.20.4 distribution (no 32-bit x86 -> no emulators without arm translation).
+            abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
+        }
+
+        externalNativeBuild {
+            cmake {
+                arguments '-DANDROID_STL=c++_shared'
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path file('src/main/cpp/CMakeLists.txt')
+            version '3.31.6'
+        }
+    }
+
+    sourceSets {
+        main {
+            // libnode.so (per ABI) ships here; CMake links against the same files.
+            jniLibs.srcDirs = ['src/main/jniLibs']
+            assets.srcDirs = ['src/main/assets']
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // Node's shared libraries are ~60-65 MB each and compress well: keep them compressed in the
+            // APK and let the installer extract them (extractNativeLibs=true).
+            useLegacyPackaging = true
+        }
+    }
+
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            release {
+                storeFile releaseKeystore
+                storePassword ksStorePassword
+                keyAlias ksKeyAlias
+                keyPassword ksKeyPassword
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+            shrinkResources false
+            if (hasReleaseKeystore) signingConfig signingConfigs.release
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Build prerequisites that are not committed to git:
+//  1. node_modules for the bundled engine (package-lock.json is committed) -> npm ci when missing
+//  2. the nodejs-mobile runtime: libnode.so per ABI + Node headers -> scripts/fetch-nodejs-mobile.*
+// ---------------------------------------------------------------------------------------------
+def nodeProjectDir = file('src/main/assets/nodejs-project')
+def nodeAbis = ['arm64-v8a', 'armeabi-v7a', 'x86_64']
+
+tasks.register('installNodeModules', Exec) {
+    group = 'build setup'
+    description = 'Installs the Node.js dependencies bundled into the APK (npm ci --omit=dev) when node_modules is missing.'
+    workingDir nodeProjectDir
+    def npm = System.getProperty('os.name').toLowerCase(Locale.ROOT).contains('windows') ? 'npm.cmd' : 'npm'
+    commandLine npm, 'ci', '--omit=dev', '--no-audit', '--no-fund'
+    onlyIf { !file("${nodeProjectDir}/node_modules/telegram/package.json").exists() }
+}
+
+tasks.register('checkNativeRuntime') {
+    group = 'build setup'
+    description = 'Checks that the nodejs-mobile runtime (libnode.so per ABI and Node headers) has been fetched.'
+    doLast {
+        def missing = []
+        nodeAbis.each { abi ->
+            if (!file("src/main/jniLibs/${abi}/libnode.so").exists()) missing << "app/src/main/jniLibs/${abi}/libnode.so"
+        }
+        if (!file('src/main/cpp/libnode/include/node/node.h').exists()) missing << 'app/src/main/cpp/libnode/include/node/ (Node headers)'
+        if (!missing.isEmpty()) {
+            throw new GradleException('The nodejs-mobile runtime is missing: ' + missing.join(', ') + '.\n' +
+                    'Run scripts/fetch-nodejs-mobile.ps1 (Windows) or scripts/fetch-nodejs-mobile.sh (macOS/Linux) once, then build again.')
+        }
+    }
+}
+
+tasks.named('preBuild') {
+    dependsOn 'installNodeModules', 'checkNativeRuntime'
+}

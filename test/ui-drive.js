@@ -1,0 +1,417 @@
+'use strict';
+/* Drives the real Tele2Drive web UI in headless Chrome (CDP over the built-in WebSocket) against
+   the local backend served by serve-ui.js (fake Telegram). Takes phone-sized screenshots and
+   reports console errors / failed requests. */
+const { spawn } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+
+// Chrome/Chromium executable: set CHROME_PATH if it is not in the default Windows location.
+const CHROME = process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe';
+const CDP_PORT = 9333;
+const APP_URL = 'http://127.0.0.1:47995/?t=uitest';
+const SHOTS = path.join(__dirname, '.out', 'shots');
+fs.rmSync(SHOTS, { recursive: true, force: true });
+fs.mkdirSync(SHOTS, { recursive: true });
+const PROFILE = path.join(os.tmpdir(), 't2d-chrome-profile-' + Date.now());
+
+// Test upload files
+const tmpDir = path.join(__dirname, '.out', 'upload');
+fs.rmSync(tmpDir, { recursive: true, force: true });
+fs.mkdirSync(tmpDir, { recursive: true });
+fs.writeFileSync(path.join(tmpDir, 'hello.txt'), 'hello from the phone UI\n'.repeat(40));
+fs.writeFileSync(path.join(tmpDir, 'vacation photo.jpg'), Buffer.alloc(30000, 0x41));
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const results = [];
+const consoleErrors = [];
+const failedRequests = [];
+
+const chrome = spawn(CHROME, [
+  '--headless=new', '--disable-gpu', '--hide-scrollbars', '--mute-audio', '--no-first-run', '--no-default-browser-check',
+  '--disable-extensions', '--disable-background-networking', '--disable-sync', '--disable-component-update',
+  '--remote-debugging-port=' + CDP_PORT, '--user-data-dir=' + PROFILE, '--window-size=412,915', 'about:blank',
+], { stdio: 'ignore' });
+
+let ws;
+let seq = 0;
+const pending = new Map();
+
+function send(method, params = {}) {
+  return new Promise((resolve, reject) => {
+    const id = ++seq;
+    pending.set(id, { resolve, reject, method });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+}
+async function js(expression, awaitPromise = true) {
+  const r = await send('Runtime.evaluate', { expression, awaitPromise, returnByValue: true, userGesture: true });
+  if (r.exceptionDetails) {
+    const d = r.exceptionDetails;
+    throw new Error('page eval failed: ' + ((d.exception && d.exception.description) || d.text));
+  }
+  return r.result ? r.result.value : undefined;
+}
+async function waitFor(expr, timeout = 10000, label) {
+  const t0 = Date.now();
+  let last;
+  while (Date.now() - t0 < timeout) {
+    try { last = await js(expr); if (last) return last; } catch (e) { last = e.message; }
+    await sleep(120);
+  }
+  throw new Error('timeout waiting for ' + (label || expr) + ' (last=' + JSON.stringify(last) + ')');
+}
+async function shot(name) {
+  const r = await send('Page.captureScreenshot', { format: 'png' });
+  fs.writeFileSync(path.join(SHOTS, name + '.png'), Buffer.from(r.data, 'base64'));
+}
+const fill = (sel, value) => js(`(() => {
+  const el = document.querySelector(${JSON.stringify(sel)});
+  if (!el) return 'missing';
+  const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, ${JSON.stringify(value)});
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  return el.value;
+})()`);
+const submit = (sel) => js(`(() => { const f = document.querySelector(${JSON.stringify(sel)}); if (!f) return 'missing'; f.requestSubmit(); return 'ok'; })()`);
+const clickText = (containerSel, text) => js(`(() => {
+  const el = [...document.querySelectorAll(${JSON.stringify(containerSel)})].find((b) => b.textContent.includes(${JSON.stringify(text)}));
+  if (!el) return 'missing';
+  el.click(); return 'ok';
+})()`);
+const visible = (sel) => js(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return false; const cs = getComputedStyle(el); return cs.display !== 'none' && cs.visibility !== 'hidden' && el.getClientRects().length > 0; })()`);
+const text = (sel) => js(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); return el ? el.innerText : ''; })()`);
+
+async function step(name, fn) {
+  try { await fn(); results.push({ ok: true, name }); console.log('  ok  -', name); }
+  catch (e) { results.push({ ok: false, name, err: e.message }); console.log('  FAIL-', name, '::', e.message); }
+}
+
+async function waitJson(url, timeout = 15000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeout) {
+    try { const r = await fetch(url); if (r.ok) return await r.json(); } catch {}
+    await sleep(150);
+  }
+  throw new Error('timeout waiting for ' + url);
+}
+
+(async () => {
+  const version = await waitJson(`http://127.0.0.1:${CDP_PORT}/json/version`);
+  console.log('browser:', version.Browser);
+  const targets = await waitJson(`http://127.0.0.1:${CDP_PORT}/json/list`);
+  const page = targets.find((t) => t.type === 'page');
+  ws = new WebSocket(page.webSocketDebuggerUrl);
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = (e) => rej(new Error('ws error')); });
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.id) {
+      const p = pending.get(m.id); pending.delete(m.id);
+      if (m.error) p.reject(new Error(p.method + ': ' + m.error.message)); else p.resolve(m.result);
+      return;
+    }
+    if (m.method === 'Runtime.exceptionThrown') {
+      const d = m.params.exceptionDetails;
+      consoleErrors.push('EXCEPTION ' + ((d.exception && d.exception.description) || d.text));
+    } else if (m.method === 'Runtime.consoleAPICalled' && (m.params.type === 'error' || m.params.type === 'warning')) {
+      consoleErrors.push(m.params.type.toUpperCase() + ' ' + m.params.args.map((a) => a.value || a.description || '').join(' '));
+    } else if (m.method === 'Log.entryAdded' && m.params.entry.level === 'error') {
+      consoleErrors.push('LOG ' + m.params.entry.text + ' ' + (m.params.entry.url || ''));
+    } else if (m.method === 'Network.responseReceived' && m.params.response.status >= 400) {
+      failedRequests.push(m.params.response.status + ' ' + m.params.response.url);
+    } else if (m.method === 'Network.loadingFailed' && !m.params.canceled) {
+      failedRequests.push('FAILED ' + m.params.errorText + ' ' + (m.params.requestId || ''));
+    }
+  };
+
+  await send('Page.enable');
+  await send('Runtime.enable');
+  await send('Log.enable');
+  await send('Network.enable');
+  await send('DOM.enable');
+  await send('Emulation.setDeviceMetricsOverride', { width: 412, height: 915, deviceScaleFactor: 2, mobile: true });
+  await send('Emulation.setTouchEmulationEnabled', { enabled: true });
+
+  // A stub for the Android bridge so the download / external-link calls can be verified.
+  await send('Page.addScriptToEvaluateOnNewDocument', { source: `window.T2D = { calls: [], startDownload(u, n, k) { this.calls.push({ fn: 'startDownload', u, n, k }); }, openExternal(u) { this.calls.push({ fn: 'openExternal', u }); }, platform() { return 'android'; } };` });
+
+  await send('Page.navigate', { url: APP_URL });
+
+  await step('first run shows the API key form', async () => {
+    await waitFor(`!!document.querySelector('#keyForm')`, 8000, 'key form');
+    assert(await visible('#authScreen'), 'auth screen visible');
+    const t = await text('#authCard');
+    for (const s of ['Connect your Telegram app', 'api_id', 'api_hash']) assert(t.includes(s), 'missing text ' + s);
+    const computed = await js(`(() => { const el = document.querySelector('#apiIdInput'); const cs = getComputedStyle(el); return cs.borderRadius + '|' + cs.backgroundColor + '|' + cs.height; })()`);
+    assert(computed.startsWith('14px'), 'api key input is styled: ' + computed);
+    await shot('01-api-key');
+    // the "Open my.telegram.org" link must go through the Android bridge, not navigate the WebView away
+    await js(`window.T2D.calls = []`);
+    await js(`document.querySelector('[data-auth="open-mytelegram"]').click()`);
+    await sleep(150);
+    const calls = await js(`window.T2D.calls`);
+    assert(calls.length === 1 && calls[0].fn === 'openExternal' && calls[0].u === 'https://my.telegram.org/apps', 'external link via bridge: ' + JSON.stringify(calls));
+    assert((await js(`location.pathname`)) === '/', 'page did not navigate away');
+  });
+
+  await step('typing in the API key field survives the 1.5 s state poll', async () => {
+    await js(`(() => { const el = document.querySelector('#apiIdInput'); el.__mark = 1; el.focus(); return 1; })()`);
+    await send('Input.insertText', { text: '987654' });
+    assert((await js(`document.querySelector('#apiIdInput').value`)) === '987654', 'typed text landed in the field');
+    await sleep(3800);
+    const st = await js(`(() => { const el = document.querySelector('#apiIdInput'); return el ? { same: el.__mark === 1, focused: document.activeElement === el, value: el.value } : { gone: true }; })()`);
+    assert(st.same, 'api_id input was not replaced by a re-render: ' + JSON.stringify(st));
+    assert(st.focused, 'api_id input kept focus while polling: ' + JSON.stringify(st));
+    assert(st.value === '987654', 'typed api_id kept: ' + JSON.stringify(st));
+  });
+
+  await step('API key: invalid input shows an error, valid input moves to phone form', async () => {
+    await fill('#apiIdInput', 'abc');
+    await fill('#apiHashInput', 'xyz');
+    await submit('#keyForm');
+    await waitFor(`document.querySelector('#authCard .form-error') && !document.querySelector('#authCard .form-error').classList.contains('hidden')`, 5000, 'key error');
+    const err = await text('#authCard .form-error');
+    assert(err.length > 5, 'error text shown');
+    await fill('#apiIdInput', '123456');
+    await fill('#apiHashInput', 'ABCDEF0123456789abcdef0123456789');
+    await submit('#keyForm');
+    await waitFor(`!!document.querySelector('#phoneForm')`, 5000, 'phone form');
+    await shot('02-phone');
+  });
+
+  await step('typing in the phone field survives the 1.5 s state poll', async () => {
+    await fill('#phoneInput', '');
+    await js(`(() => { const el = document.querySelector('#phoneInput'); el.__mark = 1; el.focus(); return 1; })()`);
+    await send('Input.insertText', { text: '+1 555' });
+    await sleep(3800);
+    const st = await js(`(() => { const el = document.querySelector('#phoneInput'); return el ? { same: el.__mark === 1, focused: document.activeElement === el, value: el.value } : { gone: true }; })()`);
+    assert(st.same, 'phone input was not replaced by a re-render: ' + JSON.stringify(st));
+    assert(st.focused, 'phone input kept focus while polling: ' + JSON.stringify(st));
+    assert(st.value === '+1 555', 'typed phone kept: ' + JSON.stringify(st));
+    await js(`document.querySelector('#phoneInput').blur()`);
+  });
+
+  await step('phone sign-in: code screen, wrong code error, right code opens the drive', async () => {
+    const phoneStyle = await js(`(() => { const el = document.querySelector('#phoneInput'); const cs = getComputedStyle(el); return cs.borderRadius + '|' + cs.backgroundColor; })()`);
+    assert(phoneStyle.startsWith('14px'), 'phone input is styled: ' + phoneStyle);
+    await fill('#phoneInput', '+1 (555) 000-0000');
+    await submit('#phoneForm');
+    await waitFor(`!!document.querySelector('#codeForm')`, 5000, 'code form');
+    await shot('03-code');
+    // Typing must survive the 1.5 s state poll: replacing the focused input closes the Android keyboard.
+    await js(`(() => { const el = document.querySelector('#codeInput'); el.__mark = 1; el.focus(); return 1; })()`);
+    await send('Input.insertText', { text: '123' });
+    await sleep(3800);
+    const cs = await js(`(() => { const el = document.querySelector('#codeInput'); return el ? { same: el.__mark === 1, focused: document.activeElement === el, value: el.value } : { gone: true }; })()`);
+    assert(cs.same, 'code input was not replaced by a re-render: ' + JSON.stringify(cs));
+    assert(cs.focused, 'code input kept focus while polling: ' + JSON.stringify(cs));
+    assert(cs.value === '123', 'typed code kept: ' + JSON.stringify(cs));
+    await fill('#codeInput', '00000');
+    await submit('#codeForm');
+    await waitFor(`document.querySelector('#authCard .form-error') && !document.querySelector('#authCard .form-error').classList.contains('hidden')`, 5000, 'wrong code error');
+    // The error rebuilds the card (template key changes); the field must be focused again with what was typed.
+    await waitFor(`(() => { const el = document.querySelector('#codeInput'); return !!el && document.activeElement === el; })()`, 5000, 'code input re-focused after error');
+    const afterErr = await js(`(() => { const el = document.querySelector('#codeInput'); return { fresh: el.__mark !== 1, value: el.value }; })()`);
+    assert(afterErr.fresh, 'error rebuilt the card');
+    assert(afterErr.value === '00000', 'typed code kept after error rebuild: ' + JSON.stringify(afterErr));
+    await fill('#codeInput', '12345');
+    await submit('#codeForm');
+    await waitFor(`!document.querySelector('#appScreen').classList.contains('hidden') && !!document.querySelector('#emptyState') && !document.querySelector('#emptyState').classList.contains('hidden')`, 8000, 'app screen');
+    assert(!(await visible('#authScreen')), 'auth hidden');
+    assert((await visible('#fab')), 'fab visible');
+    assert((await text('#statusText')) === 'Connected', 'status connected');
+  });
+
+  await step('empty drive shows the empty state and stats', async () => {
+    assert((await text('#heroFiles')) === '0', 'files 0');
+    assert((await text('#heroChannel')) === 'Tele2Drive', 'channel title');
+    await shot('04-empty');
+  });
+
+  await step('FAB -> New folder -> modal creates /Docs', async () => {
+    await js(`document.querySelector('#fab').click()`);
+    await waitFor(`document.querySelector('#sheetOverlay') && !document.querySelector('#sheetOverlay').classList.contains('hidden')`, 3000, 'sheet');
+    const items = await text('#sheetItems');
+    assert(items.includes('Upload files') && items.includes('New folder'), 'sheet items');
+    await shot('05-fab-sheet');
+    assert((await clickText('#sheetItems button', 'New folder')) === 'ok', 'click new folder');
+    await waitFor(`!document.querySelector('#modalOverlay').classList.contains('hidden')`, 3000, 'modal');
+    await shot('06-new-folder-modal');
+    await fill('#modalInput', 'Docs');
+    await js(`document.querySelector('#modalOk').click()`);
+    await waitFor(`document.querySelector('#fileList').innerText.includes('Docs')`, 8000, 'folder in list');
+    const row = await text('#fileList');
+    assert(/Docs\s*\n\s*0 items/.test(row), 'folder row shows name and item count: ' + JSON.stringify(row));
+    await waitFor(`document.querySelector('#heroFolders').textContent === '1'`, 8000, 'hero folders 1');
+  });
+
+  await step('upload a file into the drive root using the file input (as the WebView chooser would)', async () => {
+    const doc = await send('DOM.getDocument', { depth: 1 });
+    const node = await send('DOM.querySelector', { nodeId: doc.root.nodeId, selector: '#fileInput' });
+    assert(node.nodeId, 'file input found');
+    await send('DOM.setFileInputFiles', { nodeId: node.nodeId, files: [path.join(tmpDir, 'vacation photo.jpg')] });
+    await waitFor(`document.querySelector('#fileList').innerText.includes('vacation photo.jpg')`, 10000, 'uploaded file in list');
+    await waitFor(`!document.querySelector('#uploadMini') || document.querySelector('#uploadMini').classList.contains('hidden')`, 10000, 'upload finished');
+    await waitFor(`document.querySelector('#heroFiles').textContent === '1'`, 8000, 'hero files 1');
+    await waitFor(`document.querySelector('#heroBytes').textContent.includes('29.3 KB')`, 8000, 'hero bytes 29.3 KB');
+    assert((await text('#fileList')).includes('vacation photo.jpg') && (await text('#fileList')).includes('Docs'), 'root list keeps both entries');
+  });
+
+  await step('open the folder and upload a second file into it', async () => {
+    await js(`[...document.querySelectorAll('#fileList .file-card')].find((e) => e.innerText.includes('Docs')).click()`);
+    await waitFor(`!document.querySelector('#emptyState').classList.contains('hidden') && /this folder is empty/i.test(document.querySelector('#emptyState').innerText)`, 5000, 'empty folder');
+    assert((await text('#crumbs')).includes('Docs'), 'breadcrumb shows Docs');
+    assert((await text('#itemCount')) === '0 items', 'item count 0');
+    const doc = await send('DOM.getDocument', { depth: 1 });
+    const node = await send('DOM.querySelector', { nodeId: doc.root.nodeId, selector: '#fileInput' });
+    await send('DOM.setFileInputFiles', { nodeId: node.nodeId, files: [path.join(tmpDir, 'hello.txt')] });
+    await waitFor(`document.querySelector('#fileList').innerText.includes('hello.txt')`, 10000, 'uploaded file in folder');
+    await waitFor(`!document.querySelector('#uploadMini') || document.querySelector('#uploadMini').classList.contains('hidden')`, 10000, 'upload finished');
+    await sleep(400);
+    await shot('07-folder-with-file');
+  });
+
+  await step('item sheet: Download calls the Android bridge with the expected URL', async () => {
+    await js(`window.T2D.calls = []`);
+    await js(`[...document.querySelectorAll('#fileList .file-card')].find((e) => e.innerText.includes('hello.txt')).click()`);
+    await waitFor(`!document.querySelector('#sheetOverlay').classList.contains('hidden')`, 3000, 'item sheet');
+    const st = await text('#sheet');
+    for (const s of ['Download', 'Rename', 'Delete']) assert(st.includes(s), 'sheet has ' + s);
+    await shot('08-item-sheet');
+    assert((await clickText('#sheetItems button', 'Download')) === 'ok', 'click download');
+    await sleep(300);
+    const calls = await js(`window.T2D.calls`);
+    assert(calls.length === 1 && calls[0].fn === 'startDownload', 'bridge startDownload called: ' + JSON.stringify(calls));
+    assert(calls[0].u.startsWith('/api/download?path=%2FDocs%2Fhello.txt'), 'download url: ' + calls[0].u);
+    assert(calls[0].u.includes('t=uitest'), 'token in url');
+    assert(calls[0].n === 'hello.txt', 'name'); assert(calls[0].k === 'doc', 'kind: ' + calls[0].k);
+    const ext = await js(`(() => { const c = window.T2D.calls; return c; })()`);
+    assert(ext.length === 1, 'no extra calls');
+  });
+
+  await step('rename through the sheet + modal updates the list', async () => {
+    await js(`[...document.querySelectorAll('#fileList .file-card')].find((e) => e.innerText.includes('hello.txt')).click()`);
+    await waitFor(`!document.querySelector('#sheetOverlay').classList.contains('hidden')`, 3000, 'item sheet');
+    await clickText('#sheetItems button', 'Rename');
+    await waitFor(`!document.querySelector('#modalOverlay').classList.contains('hidden')`, 3000, 'rename modal');
+    // Typing in the rename dialog must survive the state poll as well.
+    await waitFor(`document.activeElement === document.querySelector('#modalInput')`, 3000, 'rename input focused');
+    await js(`document.querySelector('#modalInput').__mark = 1`);
+    await send('Input.insertText', { text: 'renamed' });
+    await sleep(3600);
+    const ms = await js(`(() => { const el = document.querySelector('#modalInput'); return { same: el.__mark === 1, focused: document.activeElement === el, value: el.value }; })()`);
+    // The field is pre-filled with the current name, so the typed text is appended to it.
+    assert(ms.same && ms.focused && ms.value === 'hello.txtrenamed', 'rename dialog survives polling: ' + JSON.stringify(ms));
+    await fill('#modalInput', 'renamed.txt');
+    await js(`document.querySelector('#modalOk').click()`);
+    await waitFor(`document.querySelector('#fileList').innerText.includes('renamed.txt') && !document.querySelector('#fileList').innerText.includes('hello.txt')`, 8000, 'renamed in list');
+  });
+
+  await step('search finds files across folders (and the search box keeps focus while typing)', async () => {
+    await js(`(() => { const el = document.querySelector('#searchInput'); el.__mark = 1; el.focus(); return 1; })()`);
+    await send('Input.insertText', { text: 'rena' });
+    await sleep(3600);
+    const ss = await js(`(() => { const el = document.querySelector('#searchInput'); return { same: el.__mark === 1, focused: document.activeElement === el, value: el.value }; })()`);
+    assert(ss.same && ss.focused && ss.value === 'rena', 'search input survives polling: ' + JSON.stringify(ss));
+    await fill('#searchInput', 'renamed');
+    await waitFor(`document.querySelector('#fileList').innerText.includes('renamed.txt')`, 6000, 'search result');
+    const info = await text('#searchInfo');
+    assert(/1/.test(info), 'search info mentions one result: ' + info);
+    await shot('09-search');
+    await js(`document.querySelector('#searchClear').click()`);
+    await waitFor(`document.querySelector('#searchInfo').classList.contains('hidden') && !document.querySelector('#searchInput').value && document.querySelector('#fileList').innerText.includes('renamed.txt') && document.querySelector('#crumbs').innerText.includes('Docs')`, 5000, 'search cleared (folder view restored)');
+    await shot('09b-search-cleared');
+  });
+
+  await step('back to root via up button / crumb', async () => {
+    await js(`document.querySelector('#upBtn').click()`);
+    await waitFor(`document.querySelector('#fileList').innerText.includes('Docs')`, 5000, 'root list');
+    await sleep(300);
+    await shot('10-home-files');
+    assert((await text('#heroFiles')) === '2', 'hero files 2 (got ' + (await text('#heroFiles')) + ')');
+    assert((await text('#heroFolders')) === '1', 'hero folders 1');
+    assert((await text('#heroBytes')).endsWith('KB'), 'hero bytes KB: ' + (await text('#heroBytes')));
+    console.log('     hero:', (await text('#heroBytes')), 'files', await text('#heroFiles'), 'folders', await text('#heroFolders'));
+  });
+
+  await step('transfers view lists the uploads', async () => {
+    await js(`document.querySelector('.nav-btn[data-view="transfers"]').click()`);
+    await waitFor(`!document.querySelector('#viewTransfers').classList.contains('hidden')`, 3000, 'transfers view');
+    await sleep(1800);
+    const t = await text('#transfersContent');
+    assert(t.includes('renamed.txt') || t.includes('vacation photo.jpg'), 'transfer cards: ' + t.slice(0, 200));
+    await shot('11-transfers');
+  });
+
+  await step('settings view renders account, encryption, folder and connection sections', async () => {
+    await js(`document.querySelector('.nav-btn[data-view="settings"]').click()`);
+    await waitFor(`!document.querySelector('#viewSettings').classList.contains('hidden')`, 3000, 'settings view');
+    await sleep(400);
+    const t = (await text('#settingsContent')).toLowerCase();
+    for (const s of ['account', 'test user', '@tester', '+15550000000', 'telegram api key', 'api_id 123456', 'encryption', 'not enabled for this drive', 'refresh from telegram', 'tele2drive for android', 'sign out']) assert(t.includes(s), 'settings missing ' + s + ' in: ' + t.slice(0, 400));
+    await shot('12-settings');
+    // scroll to bottom of settings for a second screenshot
+    await js(`(() => { const s = document.querySelector('#mainScroll'); s.scrollTop = s.scrollHeight; return s.scrollTop; })()`);
+    await sleep(250);
+    await shot('13-settings-bottom');
+    const keys = await js(`[...document.querySelectorAll('#settingsContent [data-set]')].map((e) => e.dataset.set)`);
+    console.log('     settings actions:', JSON.stringify(keys));
+  });
+
+  await step('settings: logs toggle expands, refresh from Telegram shows a toast', async () => {
+    await js(`(() => { const s = document.querySelector('#mainScroll'); s.scrollTop = 0; return 1; })()`);
+    await js(`document.querySelector('#settingsContent [data-set="toggle-logs"]').click()`);
+    await waitFor(`!!document.querySelector('#settingsContent .log-box')`, 3000, 'log box');
+    const log = await text('#settingsContent .log-box');
+    assert(log.length > 10, 'logs shown: ' + log.slice(0, 80));
+    await js(`(() => { const s = document.querySelector('#mainScroll'); s.scrollTop = s.scrollHeight; return 1; })()`);
+    await sleep(200);
+    await shot('14-settings-logs');
+    await js(`document.querySelector('#settingsContent [data-set="toggle-logs"]').click()`);
+    await js(`document.querySelector('#settingsContent [data-set="refresh"]').click()`);
+    await waitFor(`document.querySelector('#toast') && !document.querySelector('#toast').classList.contains('hidden') && /up to date|Refresh complete|Checking|Unlock/i.test(document.querySelector('#toast').innerText)`, 8000, 'refresh toast');
+    const toast = await text('#toast');
+    assert(/up to date|Refresh complete/i.test(toast), 'refresh toast: ' + toast);
+    await waitFor(`document.querySelector('#busyOverlay').classList.contains('hidden')`, 8000, 'busy hidden');
+  });
+
+  await step('sign out asks for confirmation and returns to the login form, keeping the API key', async () => {
+    await js(`(() => { const s = document.querySelector('#mainScroll'); s.scrollTop = s.scrollHeight; return 1; })()`);
+    await js(`document.querySelector('#settingsContent [data-set="logout"]').click()`);
+    await waitFor(`!document.querySelector('#modalOverlay').classList.contains('hidden') && document.querySelector('#modalTitle').innerText === 'Sign out?'`, 3000, 'logout dialog');
+    await shot('15-signout-dialog');
+    await js(`document.querySelector('#modalOk').click()`);
+    await waitFor(`!document.querySelector('#authScreen').classList.contains('hidden') && !!document.querySelector('#phoneForm')`, 8000, 'login form after sign out');
+    assert(!(await visible('#appScreen')), 'app screen hidden');
+    const t = await text('#authCard');
+    assert(t.includes('Sign in to Telegram') && !t.includes('api_id'), 'phone form without API key form');
+    await shot('16-after-signout');
+  });
+
+  // ---- report
+  await sleep(300);
+  // The invalid-API-key and wrong-code checks intentionally provoke one 400 each; everything else is unexpected.
+  const unexpectedConsole = consoleErrors.filter((e) => !/status of 400 \(Bad Request\)/.test(e));
+  const unexpectedRequests = failedRequests.filter((e) => !/^400 .*\/(api\/key|api\/login\/sign-in)$/.test(e));
+  console.log('\nUnexpected console errors/warnings (' + unexpectedConsole.length + '):');
+  for (const e of unexpectedConsole) console.log('   ', e.slice(0, 400));
+  console.log('Unexpected failed/4xx requests (' + unexpectedRequests.length + '):');
+  for (const e of unexpectedRequests) console.log('   ', e.slice(0, 300));
+  if (unexpectedConsole.length || unexpectedRequests.length) results.push({ ok: false, name: 'no unexpected console errors or failed requests', err: unexpectedConsole.concat(unexpectedRequests).join(' | ').slice(0, 300) });
+  const failed = results.filter((r) => !r.ok);
+  console.log(`\n${results.length - failed.length}/${results.length} UI checks passed`);
+  for (const f of failed) console.log('FAILED:', f.name, '::', f.err);
+
+  try { ws.close(); } catch {}
+  try { chrome.kill(); } catch {}
+  await sleep(500);
+  try { fs.rmSync(PROFILE, { recursive: true, force: true }); } catch {}
+  process.exit(failed.length ? 1 : 0);
+})().catch((e) => {
+  console.error('HARNESS ERROR', e);
+  try { chrome.kill(); } catch {}
+  process.exit(2);
+});
+
+function assert(cond, msg) { if (!cond) throw new Error(msg || 'assertion failed'); }

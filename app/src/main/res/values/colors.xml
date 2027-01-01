@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="t2d_bg">#FF07111D</color>
+    <color name="t2d_nav">#FF081423</color>
+    <color name="t2d_accent">#FF2AABEE</color>
+    <color name="ic_launcher_background">#FF1E89C4</color>
+</resources>

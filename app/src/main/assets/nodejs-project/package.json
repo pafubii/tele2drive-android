@@ -1,0 +1,13 @@
+{
+  "name": "tele2drive-mobile",
+  "version": "1.0.1",
+  "private": true,
+  "description": "Tele2Drive companion engine for Android (uses the Telegram storage format of dimzfrantic/Tele2Drive)",
+  "main": "main.js",
+  "license": "SEE LICENSE IN Tele2Drive/LICENSE",
+  "dependencies": {
+    "big-integer": "1.6.52",
+    "qrcode": "1.5.4",
+    "telegram": "2.26.22"
+  }
+}
