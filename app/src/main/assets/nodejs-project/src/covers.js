@@ -111,22 +111,30 @@ function id3TotalSize(buf) {
 
 function sameId(id, names) { return names.indexOf(id) >= 0; }
 
+/** "3" / "03" / "3/12" -> 3 (0 when the text is not a track number). */
+function parseTrackNo(text) {
+  const m = /^\s*(\d{1,4})/.exec(String(text == null ? '' : text));
+  return m ? Number(m[1]) || 0 : 0;
+}
+
 /**
- * Parses an ID3v2.2 / v2.3 / v2.4 tag: title, artist, album and the first attached picture.
- * Returns { title, artist, album, picture: { mime, data } | null } or null when buf is not a tag.
+ * Parses an ID3v2.2 / v2.3 / v2.4 tag: title, artist, album, track/disc numbers and the first
+ * attached picture. `complete` is false when the buffer ended in the middle of a frame (more bytes
+ * are needed to see the whole tag). Returns null when buf is not a tag.
  */
 function parseID3(buf) {
   if (!buf || buf.length < 10 || buf.subarray(0, 3).toString('latin1') !== 'ID3') return null;
   const major = buf[3];
   if (major < 2 || major > 4) return null;
   const flags = buf[5];
-  const end = Math.min(buf.length, id3TotalSize(buf));
+  const total = id3TotalSize(buf);
+  const end = Math.min(buf.length, total);
   let pos = 10;
   if ((flags & 0x40) && major >= 3) { // extended header
     if (major === 3) pos += 4 + buf.readUInt32BE(pos);
     else pos += syncsafe(buf, pos); // v2.4: the size includes itself
   }
-  const out = { title: '', artist: '', album: '', picture: null };
+  const out = { title: '', artist: '', album: '', albumArtist: '', track: 0, disc: 0, picture: null, complete: true };
   while (pos + 6 <= end) {
     if (buf[pos] === 0) break; // padding
     let id, fsize, hdr;
@@ -139,12 +147,16 @@ function parseID3(buf) {
       fsize = major === 4 ? syncsafe(buf, pos + 4) : buf.readUInt32BE(pos + 4);
       hdr = 10;
     }
-    if (!/^[A-Z0-9]{3,4}$/.test(id) || fsize <= 0 || pos + hdr + fsize > end) break;
+    if (!/^[A-Z0-9]{3,4}$/.test(id) || fsize <= 0) break;
+    if (pos + hdr + fsize > end) break; // frame cut short by our read
     const body = buf.subarray(pos + hdr, pos + hdr + fsize);
     pos += hdr + fsize;
     if (sameId(id, ['TIT2', 'TT2'])) out.title = decodeId3Text(body);
     else if (sameId(id, ['TPE1', 'TP1'])) out.artist = decodeId3Text(body);
+    else if (sameId(id, ['TPE2', 'TP2'])) out.albumArtist = decodeId3Text(body);
     else if (sameId(id, ['TALB', 'TAL'])) out.album = decodeId3Text(body);
+    else if (sameId(id, ['TRCK', 'TRK'])) { if (!out.track) out.track = parseTrackNo(decodeId3Text(body)); }
+    else if (sameId(id, ['TPOS', 'TPA'])) { if (!out.disc) out.disc = parseTrackNo(decodeId3Text(body)); }
     else if (!out.picture && sameId(id, ['APIC', 'PIC']) && body.length > 4) {
       const enc = body[0];
       let p = 1, mime = '';
@@ -166,17 +178,19 @@ function parseID3(buf) {
       }
     }
   }
+  out.complete = buf.length >= total; // false: our read stopped inside the tag
   return out;
 }
 
 /**
- * Parses the metadata blocks at the start of a FLAC file: VORBIS_COMMENT tags and the PICTURE block.
- * Returns { title, artist, album, picture: { mime, data } | null } or null when buf is not FLAC.
+ * Parses the metadata blocks at the start of a FLAC file: VORBIS_COMMENT tags (title, artist,
+ * album, track and disc numbers) and the PICTURE block. `complete` is false when the buffer ended
+ * before the last metadata block or inside one. Returns null when buf is not FLAC.
  */
 function parseFLAC(buf) {
   if (!buf || buf.length < 8 || buf.subarray(0, 4).toString('latin1') !== 'fLaC') return null;
   let pos = 4;
-  const out = { title: '', artist: '', album: '', picture: null };
+  const out = { title: '', artist: '', album: '', albumArtist: '', track: 0, disc: 0, picture: null, complete: false };
   while (pos + 4 <= buf.length) {
     const type = buf[pos] & 0x7f, last = (buf[pos] & 0x80) !== 0;
     const len = (buf[pos + 1] << 16) | (buf[pos + 2] << 8) | buf[pos + 3];
@@ -184,6 +198,7 @@ function parseFLAC(buf) {
     if (pos + len > buf.length) break; // block not fully in the buffer we read
     const b = buf.subarray(pos, pos + len);
     pos += len;
+    if (last) out.complete = true;
     if (type === 4 && b.length >= 8) { // VORBIS_COMMENT: "KEY=value" entries, little-endian lengths
       let p = 0;
       const vlen = b.readUInt32LE(p); p += 4 + vlen;
@@ -195,10 +210,13 @@ function parseFLAC(buf) {
           const s = b.subarray(p, p + l).toString('utf8'); p += l;
           const eq = s.indexOf('=');
           if (eq < 0) continue;
-          const k = s.slice(0, eq).toUpperCase(), v = cleanText(s.slice(eq + 1));
+          const k = s.slice(0, eq).trim().toUpperCase(), raw = s.slice(eq + 1), v = cleanText(raw);
           if (k === 'TITLE' && !out.title) out.title = v;
           else if (k === 'ARTIST' && !out.artist) out.artist = v;
+          else if (k === 'ALBUMARTIST' && !out.albumArtist) out.albumArtist = v;
           else if (k === 'ALBUM' && !out.album) out.album = v;
+          else if (k === 'TRACKNUMBER' && !out.track) { if (parseTrackNo(raw)) out.track = parseTrackNo(raw); }
+          else if (k === 'DISCNUMBER' && !out.disc) { if (parseTrackNo(raw)) out.disc = parseTrackNo(raw); }
         }
       }
     } else if (type === 6 && !out.picture && b.length >= 32) { // PICTURE
@@ -219,6 +237,96 @@ function parseFLAC(buf) {
     if (last) break;
   }
   return out;
+}
+
+// ───────────────────────── MP4 / M4A tags ─────────────────────────
+// MP4 audio (.m4a/.m4b/.mp4) keeps its metadata in a tree of "atoms": moov > udta > meta > ilst,
+// where each entry is a ©nam (title), ©ART (artist), aART (album artist), ©alb (album), trkn
+// (track number) or disk (disc number) box holding a "data" box, and covr holds the cover picture.
+
+/** The atoms between start and end (size + 4-character type; size 1 = 64-bit size, 0 = to the end). */
+function mp4Atoms(buf, start, end) {
+  const out = [];
+  let p = start;
+  while (p + 8 <= end) {
+    let size = buf.readUInt32BE(p);
+    const type = buf.subarray(p + 4, p + 8).toString('latin1');
+    let hdr = 8;
+    if (size === 1) {
+      if (p + 16 > end) break;
+      size = buf.readUInt32BE(p + 8) * 4294967296 + buf.readUInt32BE(p + 12);
+      hdr = 16;
+    } else if (size === 0) size = end - p;
+    if (size < hdr) break; // corrupt size: stop rather than loop forever
+    if (p + size > end) { out.push({ type, body: p + hdr, end, partial: true }); break; }
+    out.push({ type, body: p + hdr, end: p + size, partial: false });
+    p += size;
+  }
+  return out;
+}
+
+/** Reads the ilst metadata inside moov (body/end cover the moov payload). */
+function mp4MoovTags(buf, body, end) {
+  const out = { title: '', artist: '', album: '', albumArtist: '', track: 0, disc: 0, picture: null, complete: true };
+  const inside = mp4Atoms(buf, body, end);
+  const udta = inside.find((a) => a.type === 'udta');
+  if (!udta) return out;
+  const meta = mp4Atoms(buf, udta.body, udta.end).find((a) => a.type === 'meta');
+  if (!meta) return out;
+  // "meta" is a full box: 4 bytes of version/flags before its children (some writers omit them).
+  let kids = mp4Atoms(buf, meta.body + 4, meta.end);
+  if (!kids.some((a) => a.type === 'ilst')) kids = mp4Atoms(buf, meta.body, meta.end);
+  const ilst = kids.find((a) => a.type === 'ilst');
+  if (!ilst) return out;
+  for (const item of mp4Atoms(buf, ilst.body, ilst.end)) {
+    const data = mp4Atoms(buf, item.body, item.end).find((a) => a.type === 'data');
+    if (!data || data.end - data.body < 8) continue;
+    const kind = buf.readUInt32BE(data.body) & 0xffffff; // 1 = UTF-8 text, 13 = JPEG, 14 = PNG, 0 = binary
+    const payload = buf.subarray(data.body + 8, data.end);
+    if (item.type === '\u00a9nam') out.title = cleanText(payload.toString('utf8'));
+    else if (item.type === '\u00a9ART') out.artist = cleanText(payload.toString('utf8'));
+    else if (item.type === 'aART') out.albumArtist = cleanText(payload.toString('utf8'));
+    else if (item.type === '\u00a9alb') out.album = cleanText(payload.toString('utf8'));
+    else if (item.type === 'trkn' && payload.length >= 4) out.track = payload.readUInt16BE(2) || out.track;
+    else if (item.type === 'disk' && payload.length >= 4) out.disc = payload.readUInt16BE(2) || out.disc;
+    else if (!out.picture && item.type === 'covr' && payload.length > 0 && payload.length <= MAX_ART_BYTES) {
+      const mime = sniffImageMime(payload) || (kind === 14 ? 'image/png' : kind === 13 ? 'image/jpeg' : '');
+      if (mime) out.picture = { mime, data: payload };
+    }
+  }
+  return out;
+}
+
+/**
+ * Parses MP4 audio tags from the start of a file (moov before mdat). Returns null when the buffer
+ * does not begin with an MP4 atom or holds no complete moov atom.
+ */
+function parseMP4(buf) {
+  if (!buf || buf.length < 16) return null;
+  const top = mp4Atoms(buf, 0, buf.length);
+  const first = top[0];
+  if (!first || ['ftyp', 'moov', 'mdat', 'free', 'wide', 'skip', 'styp'].indexOf(first.type) < 0) return null;
+  const moov = top.find((a) => a.type === 'moov' && !a.partial);
+  if (!moov) return null;
+  return mp4MoovTags(buf, moov.body, moov.end);
+}
+
+/**
+ * Parses MP4 audio tags from a buffer cut from the END of a file (many .m4a files keep moov after
+ * the audio data): looks for a "moov" atom anywhere in buf and reads what is inside it.
+ */
+function parseMP4Tail(buf) {
+  if (!buf || buf.length < 16) return null;
+  for (let i = 4; i + 8 <= buf.length; i++) {
+    if (buf[i] !== 0x6d || buf[i + 1] !== 0x6f || buf[i + 2] !== 0x6f || buf[i + 3] !== 0x76) continue; // "moov"
+    const size = buf.readUInt32BE(i - 4);
+    if (size < 8) continue;
+    const body = i + 4; // "moov" is 8 bytes of header, so the body starts at i + 4
+    const end = Math.min(buf.length, i - 4 + size);
+    if (body >= end) continue;
+    return mp4MoovTags(buf, body, end);
+  }
+  return null;
 }
 
 // ───────────────────────── Online lookup ─────────────────────────
@@ -360,4 +468,4 @@ async function lookupOnline(track, deps = {}) {
   return null;
 }
 
-module.exports = { parseTrackName, parseID3, parseFLAC, id3TotalSize, sniffImageMime, lookupOnline, matchScore, httpGet, MAX_ART_BYTES };
+module.exports = { parseTrackName, parseID3, parseFLAC, parseMP4, parseMP4Tail, id3TotalSize, sniffImageMime, lookupOnline, matchScore, httpGet, MAX_ART_BYTES };

@@ -536,13 +536,15 @@ function naturalCompare(a, b) {
   if (xa.length !== xb.length) return xa.length - xb.length;
   return ra < rb ? -1 : ra > rb ? 1 : 0;
 }
-// Playlist order, the same rule as the engine's (src/mobile-engine.js): a name with a track number
-// keeps its track order, everything else is alphabetical by song title ("Artist - Title" counted as
-// the title), so numbering a song is optional. Numbered songs come before unnumbered ones.
-const SONG_EXT = /^(mp3|m4a|m4b|aac|wav|flac|ogg|oga|opus|wma|aif|aiff|mid|midi)$/i;
-function isSongName(name) {
-  const m = /\.([a-z0-9]+)$/i.exec(String(name || ''));
-  return !!(m && SONG_EXT.test(m[1]));
+// Playlist order, the same rule as the engine's (src/mobile-engine.js): album order. Song tags read
+// by the engine ride along on the listing items (album, albumArtist, artist, title, track, disc).
+//  1. Songs with an album tag: grouped by album artist + album, in disc / track order.
+//  2. Songs with a track number only: after the albums, by track number.
+//  3. Songs without tags: track number in the name if there is one, else by song title
+//     ("Artist - Title" counted as the title).
+function posInt(v) {
+  const n = Number(v);
+  return n > 0 && n < 100000 && Math.floor(n) === n ? n : 0;
 }
 function songKey(name) {
   const base = String(name == null ? '' : name).replace(/\.[a-z0-9]{1,5}$/i, '');
@@ -554,16 +556,34 @@ function songKey(name) {
   const title = parts.length >= 2 ? parts[parts.length - 1] : rest;
   return { no, artist, title };
 }
+function songParts(a) {
+  const it = a && typeof a === 'object' ? a : {};
+  const k = songKey(it.name);
+  const albumArtist = String(it.albumArtist || '').trim();
+  return {
+    album: String(it.album || '').trim(),
+    albumArtist: albumArtist || String(it.artist || '').trim() || k.artist,
+    artist: String(it.artist || '').trim() || k.artist,
+    title: String(it.title || '').trim() || k.title,
+    track: posInt(it.track) || k.no || 0,
+    disc: posInt(it.disc) || 0,
+  };
+}
 function songCompare(a, b) {
-  const ka = songKey(a.name), kb = songKey(b.name);
-  if (ka.no != null || kb.no != null) {
-    if (ka.no != null && kb.no != null) {
-      if (ka.no !== kb.no) return ka.no - kb.no;
-    } else {
-      return ka.no != null ? -1 : 1;
-    }
+  const x = songParts(a), y = songParts(b);
+  const xa = !!x.album, ya = !!y.album;
+  if (xa !== ya) return xa ? -1 : 1;
+  if (xa) {
+    const d = naturalCompare(x.albumArtist, y.albumArtist) || naturalCompare(x.album, y.album);
+    if (d) return d;
   }
-  return naturalCompare(ka.title, kb.title) || naturalCompare(ka.artist, kb.artist) || naturalCompare(a.name, b.name);
+  const xd = x.disc || 1, yd = y.disc || 1;
+  if (xd !== yd) return xd - yd;
+  if (x.track !== y.track) {
+    if (x.track && y.track) return x.track - y.track;
+    return x.track ? -1 : 1;
+  }
+  return naturalCompare(x.title, y.title) || naturalCompare(x.artist, y.artist) || naturalCompare(a.name, b.name) || 0;
 }
 /** The playlist for a song: every playable song of the open folder (or search results), in order. */
 function playerPlaylist(item) {
@@ -583,11 +603,15 @@ function playbackBridge(state, extra) {
   if (!pl || pl.kind !== 'audio') return;
   const el = pl.el;
   const total = pl.playlist.length;
+  // Second line of the notification: the song's artist and its place in the album / folder
+  // ("Daft Punk · Discovery 3", "Tele2Drive · Docs 2/5"); the engine computed item.place in album order.
+  const place = pl.item.place || (total > 1 ? `${pl.index + 1} of ${total}` : '');
+  const who = String(pl.item.artist || 'Tele2Drive').trim() || 'Tele2Drive';
   const msg = {
     active: state !== 'stopped',
     state,
     title: trackTitle(pl.item),
-    artist: total > 1 ? `Tele2Drive · ${pl.index + 1} of ${total}` : 'Tele2Drive',
+    artist: place ? `${who} · ${place}` : who,
     positionMs: Math.max(0, Math.round((el.currentTime || 0) * 1000)),
     durationMs: isFinite(el.duration) && el.duration > 0 ? Math.round(el.duration * 1000) : 0,
     hasNext: pl.index < total - 1,
@@ -606,7 +630,10 @@ function stopPlaybackBridge() {
 function playerSub(pl) {
   const it = pl.item;
   const n = pl.playlist.length;
-  const pos = pl.kind === 'audio' && n > 1 ? `${pl.index + 1} of ${n} · ` : '';
+  // Albums tracks show their place as "Discovery 3" (disc-track for multi-disc albums); songs
+  // without tags show "Folder 2/5"; a lone song has no position.
+  let pos = '';
+  if (pl.kind === 'audio' && (it.place || n > 1)) pos = (it.place || `${pl.index + 1} of ${n}`) + ' · ';
   $('playerSub').textContent = `${pos}${formatBytes(it.size)} · streaming from Telegram${it.encrypted ? ' · decrypted on the fly' : ''}`;
 }
 function playerDownload() {

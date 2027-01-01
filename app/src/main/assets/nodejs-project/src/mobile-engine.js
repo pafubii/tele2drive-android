@@ -12,13 +12,20 @@ const { TelegramStorage, CHANNEL_MARK, ANON_MARK } = require('./telegram');
 const { Pastas } = require('./pastas');
 const { mesclarIndices, migrarCategorias, reconciliarMensagensPrincipal, nomeSeguro, PASTA_RAIZ } = require('./sync');
 const cifra = require('./cifra');
-const { parseID3, parseFLAC, id3TotalSize, sniffImageMime, parseTrackName, lookupOnline } = require('./covers');
+const { parseID3, parseFLAC, parseMP4, parseMP4Tail, id3TotalSize, sniffImageMime, parseTrackName, lookupOnline } = require('./covers');
 
 const PART_SIZE = 1900 * 1024 * 1024; // same 1900 MiB part limit as src/webdav.js
-const VERSION = '1.2.3';
+const VERSION = '1.2.4';
 const COVER_MAX = 8 * 1024 * 1024; // largest cover image accepted (embedded or downloaded)
 const COVER_MISS_TTL = 7 * 24 * 3600 * 1000; // "no cover found" is remembered for a week
 const COVER_AUDIO_EXT = new Set(['mp3', 'm4a', 'm4b', 'aac', 'wav', 'flac', 'ogg', 'oga', 'opus', 'wma', 'aif', 'aiff']); // only songs have covers
+// Songs whose own tags are read for the album order: ID3 (mp3), Vorbis comments / FLAC pictures (flac),
+// MP4 boxes (m4a / m4b / mp4). Read sizes: a small first look, then at most TAG_MAX bytes when the
+// tag (usually an embedded cover picture) is larger and declares its size.
+const TAG_AUDIO_EXT = new Set(['mp3', 'flac', 'm4a', 'm4b', 'mp4']);
+const TAG_FIRST_READ = 24 * 1024;
+const TAG_MAX_READ = 2 * 1024 * 1024;
+const TAG_WORKERS = 4; // concurrent tag reads for one listing
 const ENGINE_VERSION = '0.11.3';
 
 const comTempo = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('Telegram did not answer in time')), ms))]);
@@ -77,11 +84,17 @@ function naturalCompare(a, b) {
   if (xa.length !== xb.length) return xa.length - xb.length;
   return ra < rb ? -1 : ra > rb ? 1 : 0;
 }
-// Playlist order for songs, without needing numbers in the names. A name that starts with a track
-// number ("01 - Intro", "1. Intro", "CD1-03 Intro") keeps its track order, so numbered albums play
-// in the intended sequence. Everything else is ordered by song title: an "Artist - Title" prefix is
-// dropped, so unnumbered songs ("Daft Punk - Get Lucky.mp3") are alphabetical by what the song is
-// called, not by who made it. Numbered songs come before unnumbered ones in the same folder.
+// Album order for songs. The phone's V8 has no ICU data, so localeCompare's options do nothing
+// there; this plain-JS ordering gives the same result everywhere:
+//  1. Songs tagged with an album (ID3 TALB, FLAC/Vorbis ALBUM, MP4 ©alb) are grouped by album
+//     (album artist first, so "Various Artists" compilations stay apart from the same title by one
+//     artist) and play in the album's own order: disc number, then track number (TRCK / TRACKNUMBER
+//     / trkn), then title.
+//  2. A song with a track number but no album tag follows (by track number).
+//  3. Songs with no tags at all are ordered by name: a leading track number in the name
+//     ("01 - Intro", "1. Intro", "CD1-03 Intro") counts as the track number; otherwise by song title
+//     with an "Artist - " prefix dropped ("Daft Punk - Get Lucky.mp3" is under "Get Lucky").
+// Within every group the raw file name breaks ties, so the order is always stable.
 const SONG_EXT = /^(mp3|m4a|m4b|aac|wav|flac|ogg|oga|opus|wma|aif|aiff|mid|midi)$/i;
 function isSongName(name) {
   const m = /\.([a-z0-9]+)$/i.exec(String(name || ''));
@@ -99,19 +112,56 @@ function songKey(name) {
   const title = parts.length >= 2 ? parts[parts.length - 1] : rest;
   return { no, artist, title };
 }
-/** Order of two songs (see the note above): track number first, then title, then artist. */
-function songCompare(a, b) {
-  const ka = songKey(a.name), kb = songKey(b.name);
-  if (ka.no != null || kb.no != null) {
-    if (ka.no != null && kb.no != null) {
-      if (ka.no !== kb.no) return ka.no - kb.no;
-    } else {
-      return ka.no != null ? -1 : 1; // numbered songs first
-    }
-  }
-  return naturalCompare(ka.title, kb.title) || naturalCompare(ka.artist, kb.artist) || naturalCompare(a.name, b.name);
+function posInt(v) {
+  const n = Number(v);
+  return n > 0 && n < 100000 && Math.floor(n) === n ? n : 0;
 }
-/** Folder listing / search order: folders first, songs in playlist order, other files by name. */
+/** A number as "1", "1.5", "2" (for display in the playlist subtitle), or '' when there is none. */
+function fmtNo(n) {
+  return n ? String(Math.round(n * 10) / 10) : '';
+}
+/** Short label of where a song sits in the album order: its album, or the folder for untagged songs. */
+function albumLabel(a) {
+  const x = songParts(a);
+  if (x.album) return x.album;
+  const p = String(a && a.path || '');
+  return baseOf(p.replace(/\/[^/]*$/, '')) || 'Tele2Drive'; // parent folder's name ('' at the root)
+}
+/**
+ * Everything the song order needs about one item: tags (album, albumArtist, artist, title, track,
+ * disc — attached by the engine from the file's own tags) with the file name as the fallback.
+ */
+function songParts(a) {
+  const it = a && typeof a === 'object' ? a : {};
+  const k = songKey(it.name);
+  const albumArtist = String(it.albumArtist || '').trim();
+  return {
+    album: String(it.album || '').trim(),
+    albumArtist: albumArtist || String(it.artist || '').trim() || k.artist,
+    artist: String(it.artist || '').trim() || k.artist,
+    title: String(it.title || '').trim() || k.title,
+    track: posInt(it.track) || k.no || 0,
+    disc: posInt(it.disc) || 0,
+  };
+}
+/** Order of two songs (see the note above). */
+function songCompare(a, b) {
+  const x = songParts(a), y = songParts(b);
+  const xa = !!x.album, ya = !!y.album;
+  if (xa !== ya) return xa ? -1 : 1; // album tracks first
+  if (xa) {
+    const d = naturalCompare(x.albumArtist, y.albumArtist) || naturalCompare(x.album, y.album);
+    if (d) return d;
+  }
+  const xd = x.disc || 1, yd = y.disc || 1;
+  if (xd !== yd) return xd - yd; // multi-disc albums: disc 1 before disc 2
+  if (x.track !== y.track) {
+    if (x.track && y.track) return x.track - y.track;
+    return x.track ? -1 : 1; // numbered songs before unnumbered ones
+  }
+  return naturalCompare(x.title, y.title) || naturalCompare(x.artist, y.artist) || naturalCompare(a.name, b.name) || 0;
+}
+/** Folder listing / search order: folders first, songs in album order, other files by name. */
 function listingOrder(a, b) {
   if (a.type !== b.type) return a.type === 'dir' ? -1 : 1;
   if (isSongName(a.name) && isSongName(b.name)) return songCompare(a, b);
@@ -189,6 +239,7 @@ class MobileEngine {
     this._emitBound = null;
     this._coverLookup = lookupOnline; // online album-art lookup (replaced in tests, never called with the network there)
     this._coverInflight = new Map();
+    this._tagsInflight = new Map(); // path -> Promise<tags|null> (one tag read per file at a time)
 
     this.config = this._readConfig();
     this.index = new IndexStore(path.join(dataDir, 'indice.json'));
@@ -640,7 +691,7 @@ class MobileEngine {
     return out;
   }
 
-  list(p) {
+  async list(p) {
     const n = norm(p || '/');
     const node = this.index.get(n);
     if (!node) throw Object.assign(new Error('Folder not found.'), { status: 404 });
@@ -657,11 +708,13 @@ class MobileEngine {
       }
       return item;
     }).filter((c) => c.name && !ehLixo(c.path));
+    await this._tagItems(items); // songs carry their tags (album, track, disc, title, artist) -> album order
     items.sort(listingOrder);
+    this._placeItems(items);
     return { path: node.path === '/' ? '/' : node.path, breadcrumbs: this.breadcrumbs(n), items, stats: this.index.stats() };
   }
 
-  search(q) {
+  async search(q) {
     const needle = String(q || '').trim().toLowerCase();
     if (needle.length < 2) return { items: [] };
     const out = [];
@@ -671,8 +724,151 @@ class MobileEngine {
       out.push({ name: baseOf(n.path), path: n.path, type: n.type, size: n.size || 0, mtime: n.mtime || 0 });
       if (out.length >= 150) break;
     }
+    await this._tagItems(out);
     out.sort(listingOrder);
+    this._placeItems(out);
     return { items: out, stats };
+  }
+
+  // ---------- song tags (for the album order) ----------
+  _tagPaths(p) {
+    const key = crypto.createHash('sha1').update(String(p)).digest('hex').slice(0, 24);
+    const dir = path.join(this.dataDir, 'tags');
+    return { dir, meta: path.join(dir, key + '.json') };
+  }
+
+  /** Reads up to n bytes from the end of a Telegram part (used for MP4 tags stored after the audio). */
+  async _readTail(part, n) {
+    const size = Math.max(0, Number(part && part.size) || 0);
+    if (!size) return Buffer.alloc(0);
+    const start = Math.max(0, size - n);
+    const chunks = [];
+    for await (const buf of this.tg.readRange(part, start, size - 1)) chunks.push(buf);
+    return Buffer.concat(chunks);
+  }
+
+  /**
+   * Tags of a song file: { title, artist, album, albumArtist, track, disc } from the file itself, or
+   * null when it has none / is not a tagged song format / is encrypted while the vault is locked.
+   * Cached in <dataDir>/tags per file version (size + mtime), so a folder is only read once.
+   */
+  async _tagsFor(p, node) {
+    const name = baseOf(node.path);
+    const ext = (name.split('.').pop() || '').toLowerCase();
+    if (!TAG_AUDIO_EXT.has(ext)) return null;
+    const parts = node.parts || [];
+    const first = parts.find((pt) => pt && pt.size > 0);
+    if (!first) return null;
+    const stamp = `${node.size || 0}:${node.mtime || 0}`;
+    const paths = this._tagPaths(node.path);
+    let meta = null;
+    try { meta = JSON.parse(fs.readFileSync(paths.meta, 'utf8')); } catch {}
+    if (meta && meta.stamp === stamp) return meta.tags || null;
+    const encrypted = parts.some((pt) => pt && pt.cx);
+    if (encrypted && !(this.tg && this.tg.chave)) return null; // no key: the bytes are ciphertext
+    const key = node.path;
+    if (this._tagsInflight.has(key)) return this._tagsInflight.get(key);
+    const job = this._readTags(node, ext, first, parts, stamp, paths).finally(() => { if (this._tagsInflight.get(key) === job) this._tagsInflight.delete(key); });
+    this._tagsInflight.set(key, job);
+    return job;
+  }
+
+  async _readTags(node, ext, first, parts, stamp, paths) {
+    let tags = null;
+    try {
+      const read = (n) => this._readHead([first], Math.min(first.size, n));
+      let head = await read(TAG_FIRST_READ);
+      if (ext === 'mp3') {
+        tags = parseID3(head);
+        // The ID3 tag declares its total size; a cover picture inside can make it much larger than
+        // the first read. Read again for the declared size, up to the cap.
+        if (tags && !tags.complete) {
+          const need = id3TotalSize(head);
+          if (need > head.length && need <= TAG_MAX_READ) tags = parseID3(await read(need));
+        }
+      } else if (ext === 'flac') {
+        tags = parseFLAC(head);
+        if (tags && !tags.complete && first.size > head.length) tags = parseFLAC(await read(TAG_MAX_READ));
+      } else { // m4a / m4b / mp4
+        tags = parseMP4(head);
+        if (!tags && first.size > head.length) {
+          // moov after mdat (moov at the end of the file): look in the last bytes of the last part.
+          const last = parts.filter((pt) => pt && pt.size > 0).pop();
+          const tail = await this._readTail(last, Math.min(last.size, TAG_MAX_READ));
+          tags = parseMP4Tail(tail);
+        }
+      }
+    } catch (e) {
+      this._logLocal('Tags: could not read', baseOf(node.path), '-', (e && (e.errorMessage || e.message)) || e);
+      tags = null;
+    }
+    const t = tags ? {
+    title: String(tags.title || '').trim(),
+    artist: String(tags.artist || '').trim(),
+    album: String(tags.album || '').trim(),
+    albumArtist: String(tags.albumArtist || '').trim(),
+    track: posInt(tags.track) || 0,
+    disc: posInt(tags.disc) || 0,
+  } : null;
+    const saved = t && (t.title || t.artist || t.album || t.track || t.disc) ? t : null;
+    try {
+      fs.mkdirSync(paths.dir, { recursive: true });
+      const tmp = paths.meta + '.' + process.pid + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify({ stamp, tags: saved }));
+      fs.renameSync(tmp, paths.meta);
+    } catch {}
+    return saved;
+  }
+
+  /** Attaches the tags of each audio file item (album, albumArtist, artist, title, track, disc). */
+  async _tagItems(items) {
+    const queue = items.filter((it) => it && it.type === 'file' && TAG_AUDIO_EXT.has((String(it.name).split('.').pop() || '').toLowerCase()));
+    if (!queue.length) return items;
+    let next = 0;
+    const worker = async () => {
+      while (next < queue.length) {
+        const it = queue[next++];
+        const node = this.index.get(it.path);
+        if (!node) continue;
+        let t = null;
+        try { t = await this._tagsFor(it.path, node); } catch { t = null; }
+        if (!t) continue;
+        if (t.title) it.title = t.title;
+        if (t.artist) it.artist = t.artist;
+        if (t.album) it.album = t.album;
+        if (t.albumArtist) it.albumArtist = t.albumArtist;
+        if (t.track) it.track = t.track;
+        if (t.disc) it.disc = t.disc;
+      }
+    };
+    const n = Math.min(TAG_WORKERS, queue.length);
+    await Promise.all(Array.from({ length: n }, () => worker()));
+    return items;
+  }
+
+  /**
+   * Where each song sits in the album order, for the player's subtitle and the notification:
+   * "Discovery 3" / "The Wall 2-1" for an album track (disc-track when there are several discs),
+   * "Docs 2/5" for a song without an album tag, counted among the other songs of its folder.
+   * Call after the items have been sorted.
+   */
+  _placeItems(items) {
+    const songs = items.filter((it) => it && it.type === 'file' && isSongName(it.name));
+    const total = new Map();
+    for (const it of songs) {
+      const k = albumLabel(it);
+      total.set(k, (total.get(k) || 0) + 1);
+    }
+    const seen = new Map();
+    for (const it of songs) {
+      const p = songParts(it);
+      const k = albumLabel(it);
+      const n = (seen.get(k) || 0) + 1;
+      seen.set(k, n);
+      if (p.album) it.place = `${p.album} ${p.disc > 1 ? p.disc + '-' : ''}${fmtNo(p.track)}`.trimEnd();
+      else if ((total.get(k) || 0) > 1) it.place = `${k} ${n}/${total.get(k)}`;
+    }
+    return items;
   }
 
   // ---------- mutations ----------
@@ -1057,7 +1253,7 @@ class MobileEngine {
     }
 
     let tags = null;
-    if (ext === 'mp3' || ext === 'flac') {
+    if (ext === 'mp3' || ext === 'flac' || ext === 'm4a' || ext === 'm4b' || ext === 'mp4') {
       try {
         const first = (node.parts || []).find((pt) => pt && pt.size > 0);
         if (first) {
@@ -1068,7 +1264,18 @@ class MobileEngine {
             const need = id3TotalSize(head);
             if (need > head.length && need <= 16 * 1024 * 1024) head = await this._readHead([first], Math.min(first.size, need));
             tags = parseID3(head);
-          } else tags = parseFLAC(head);
+          } else if (ext === 'flac') tags = parseFLAC(head);
+          else {
+            tags = parseMP4(head);
+            if (!tags && first.size > head.length) {
+              // .m4a files often keep moov (with the cover and tags) after the audio: look at the end.
+              const last = (node.parts || []).filter((pt) => pt && pt.size > 0).pop();
+              let tail = await this._readTail(last, Math.min(last.size, 4 * 1024 * 1024));
+              tags = parseMP4Tail(tail);
+              // covr pictures are not size-capped by the parser's caller here: enforce COVER_MAX
+              if (tags && tags.picture && tags.picture.data && tags.picture.data.length > COVER_MAX) tags.picture = null;
+            }
+          }
         }
       } catch (e) { this._logLocal('Cover: could not read tags of', name, '-', (e && (e.errorMessage || e.message)) || e); }
     }
@@ -1151,6 +1358,7 @@ class MobileEngine {
     try { fs.rmSync(path.join(this.dataDir, 'indice.json'), { force: true }); } catch {}
     try { fs.rmSync(this._arqBase(), { force: true }); } catch {}
     try { fs.rmSync(path.join(this.dataDir, 'covers'), { recursive: true, force: true }); } catch {} // album art belongs to this account's library
+    try { fs.rmSync(path.join(this.dataDir, 'tags'), { recursive: true, force: true }); } catch {} // so do the cached song tags
     this.index._reset();
     this.user = null; this.locked = false; this.qr = null; this.status = 'disconnected'; this.offline = false;
     this.lastError = '';
@@ -1192,4 +1400,4 @@ class MobileEngine {
   }
 }
 
-module.exports = { MobileEngine, normalizaTelefone, PART_SIZE, streamMime, parseRange, naturalCompare, songCompare, songKey };
+module.exports = { MobileEngine, normalizaTelefone, PART_SIZE, streamMime, parseRange, naturalCompare, songCompare, songKey, songParts };

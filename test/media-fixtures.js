@@ -64,7 +64,8 @@ function buildTag(major, frames) {
 }
 
 /**
- * Builds an ID3v2 tag. opts: { major = 3, enc = 0, title, artist, album, picture, picMime = 'image/png' }
+ * Builds an ID3v2 tag. opts: { major = 3, enc = 0, title, artist, album, albumArtist, track, disc,
+ * picture, picMime = 'image/png' } — track / disc are written as "n" or "n/total" strings ("3/12").
  */
 function id3Tag(opts = {}) {
   const major = opts.major || 3, enc = opts.enc === undefined ? 0 : opts.enc;
@@ -72,6 +73,9 @@ function id3Tag(opts = {}) {
   if (opts.title) frames.push(textFrame(major === 2 ? 'TT2' : 'TIT2', opts.title, major, enc));
   if (opts.artist) frames.push(textFrame(major === 2 ? 'TP1' : 'TPE1', opts.artist, major, enc));
   if (opts.album) frames.push(textFrame(major === 2 ? 'TAL' : 'TALB', opts.album, major, enc));
+  if (opts.albumArtist) frames.push(textFrame(major === 2 ? 'TP2' : 'TPE2', opts.albumArtist, major, enc));
+  if (opts.track) frames.push(textFrame(major === 2 ? 'TRK' : 'TRCK', String(opts.track), major, enc));
+  if (opts.disc) frames.push(textFrame(major === 2 ? 'TPA' : 'TPOS', String(opts.disc), major, enc));
   if (opts.picture) frames.push(apicFrame(opts.picture, opts.picMime || 'image/png', major, enc));
   return buildTag(major, frames);
 }
@@ -93,16 +97,19 @@ function flacBlock(type, data, last) {
   return Buffer.concat([h, data]);
 }
 /**
- * Builds a FLAC stream: STREAMINFO (zeroed), optional VORBIS_COMMENT with TITLE/ARTIST/ALBUM and an
- * optional PICTURE block, followed by filler bytes.
+ * Builds a FLAC stream: STREAMINFO (zeroed), optional VORBIS_COMMENT with TITLE/ARTIST/ALBUM/
+ * ALBUMARTIST/TRACKNUMBER/DISCNUMBER and an optional PICTURE block, followed by filler bytes.
  */
-function flac({ title, artist, album, picture, picMime = 'image/png', bytes = 20000, seed = 2 } = {}) {
+function flac({ title, artist, album, albumArtist, track, disc, picture, picMime = 'image/png', bytes = 20000, seed = 2 } = {}) {
   const blocks = [];
   blocks.push(flacBlock(0, Buffer.alloc(34), false));
   const comments = [];
   if (title) comments.push('TITLE=' + title);
   if (artist) comments.push('ARTIST=' + artist);
   if (album) comments.push('ALBUM=' + album);
+  if (albumArtist) comments.push('ALBUMARTIST=' + albumArtist);
+  if (track) comments.push('TRACKNUMBER=' + track);
+  if (disc) comments.push('DISCNUMBER=' + disc);
   if (comments.length) {
     const vendor = Buffer.from('test', 'utf8');
     const parts = [Buffer.alloc(4), vendor, Buffer.alloc(4)];
@@ -126,4 +133,48 @@ function flac({ title, artist, album, picture, picMime = 'image/png', bytes = 20
   return Buffer.concat([Buffer.from('fLaC', 'latin1'), ...blocks, filler(bytes, seed)]);
 }
 
-module.exports = { png, id3Tag, mp3, flac, filler };
+// ───────── MP4 / M4A ─────────
+/** One MP4 box: 4-byte big-endian size + 4-character type + payload(s). */
+function box(type, ...payloads) {
+  const body = Buffer.concat(payloads.map((p) => (Buffer.isBuffer(p) ? p : Buffer.from(p))));
+  const h = Buffer.alloc(8);
+  h.writeUInt32BE(body.length + 8, 0);
+  h.write(type, 4, 'latin1');
+  return Buffer.concat([h, body]);
+}
+/** The "data" box inside an ilst entry: version/flags (kind: 1 text, 13 jpeg, 14 png, 0 binary), locale, payload. */
+function dataBox(payload, kind = 1) {
+  const h = Buffer.alloc(8);
+  h.writeUInt32BE(kind, 0);
+  return box('data', h, payload);
+}
+
+/**
+ * Builds an M4A file: ftyp + moov (udta > meta > ilst with title/artist/album/album artist/track
+ * number/disc number/cover) + mdat filler. opts: { title, artist, album, albumArtist, track, disc,
+ * total, picture, picMime = 'image/png', moovAtEnd = false, bytes = 20000, seed = 3 }.
+ */
+function m4a(opts = {}) {
+  const ilst = [];
+  if (opts.title) ilst.push(box('\u00a9nam', dataBox(Buffer.from(opts.title, 'utf8'))));
+  if (opts.artist) ilst.push(box('\u00a9ART', dataBox(Buffer.from(opts.artist, 'utf8'))));
+  if (opts.albumArtist) ilst.push(box('aART', dataBox(Buffer.from(opts.albumArtist, 'utf8'))));
+  if (opts.album) ilst.push(box('\u00a9alb', dataBox(Buffer.from(opts.album, 'utf8'))));
+  if (opts.track) {
+    const p = Buffer.alloc(8); p.writeUInt16BE(opts.track, 2); if (opts.total) p.writeUInt16BE(opts.total, 4);
+    ilst.push(box('trkn', dataBox(p, 0)));
+  }
+  if (opts.disc) {
+    const p = Buffer.alloc(6); p.writeUInt16BE(opts.disc, 2);
+    ilst.push(box('disk', dataBox(p, 0)));
+  }
+  if (opts.picture) ilst.push(box('covr', dataBox(opts.picture, opts.picMime === 'image/jpeg' ? 13 : 14)));
+  const hdlr = box('hdlr', Buffer.alloc(8), Buffer.from('mdirappl', 'latin1'), Buffer.alloc(12));
+  const meta = box('meta', Buffer.alloc(4), hdlr, box('ilst', ...ilst));
+  const moov = box('moov', box('mvhd', Buffer.alloc(100)), box('udta', meta));
+  const ftyp = box('ftyp', Buffer.from('M4A \0\0\0\0M4A mp42isom', 'latin1'));
+  const mdat = box('mdat', filler(opts.bytes === undefined ? 20000 : opts.bytes, opts.seed || 3));
+  return opts.moovAtEnd ? Buffer.concat([ftyp, mdat, moov]) : Buffer.concat([ftyp, moov, mdat]);
+}
+
+module.exports = { png, id3Tag, mp3, flac, m4a, filler };

@@ -61,15 +61,23 @@ so uninstall the release build first (Android refuses to update an app with a di
   picture), otherwise one looked up online by artist and title (iTunes Search, then Deezer) using the
   file's tags or its name (`Artist - Title.mp3`). Found covers are cached on the phone; when there is
   none the music-note icon stays.
-- **Songs play as a playlist** – opening a song plays the audio files of the open folder (or of the
-  search results) as a list. Song names do **not** need track numbers: files are ordered by song
-  title, with an `Artist - ` prefix ignored (`Zz Top - Aardvark.mp3` is listed under *Aardvark*, next
-  to `Daft Punk - Get Lucky.mp3` under *Get Lucky*), so a plain folder of songs plays alphabetically
-  by title. Names that do start with a track number (`01 - Intro.mp3`, `1. Intro.mp3`,
-  `CD1-03 Intro.mp3`) keep their track order — handy for albums — and come before the unnumbered
-  songs of the same folder. When a song finishes the next one starts by itself and the last one stops
-  instead of looping. The buttons under the progress bar go to the previous song (back to the start of
-  the current one first), play/pause, and the next song.
+- **Songs play as a playlist, in album order** – opening a song plays the audio files of the open
+  folder (or of the search results) as a list, ordered the way the album was meant to be heard. The
+  order comes from the **tags inside the files**, not from the file names: albums are grouped by
+  album artist + album, and inside an album the songs follow the disc number and the track number
+  (`TRCK`/`TPOS` in MP3 ID3 tags, `TRACKNUMBER`/`DISCNUMBER` in FLAC, `trkn`/`disk` in M4A), then the
+  title. A song from an album therefore sits in its album's section even when its file name is just
+  `Aerodynamic.m4a`. Songs without an album tag come after the albums: a track number (from the tag,
+  or from the name as `01 - Intro.mp3` / `1. Intro.mp3` / `CD1-03 Intro.mp3`) orders them, and songs
+  with no numbering at all are ordered by title with an `Artist - ` prefix ignored. The tags are read
+  once per file (only the start of the file — or the end for `.m4a` files that store their tags there)
+  and cached on the phone. The player's subtitle shows where the song sits, e.g. `Discovery 3` or
+  `The Wall 2-1` for album tracks and `Docs 2/5` for the unnumbered songs of a folder, and the media
+  notification's second line shows the artist and that place. When a song finishes the next one
+  starts by itself and the last one stops instead of looping. The buttons under the progress bar go to
+  the previous song (back to the start of the current one first), play/pause, and the next song.
+  Files that carry no tags at all (a folder of WAV files, for example) fall back to the file-name
+  order above, so they keep working without any tagging.
 - **Background play** – the song keeps playing when you leave the app, switch to another app or lock
   the screen. A media notification shows the song, artist, album art and the previous / play-pause /
   next buttons; the lock screen and Bluetooth/headset controls work too. Closing the player (X or
@@ -118,9 +126,21 @@ Node.js 18.20.4 runtime (nodejs-mobile v18.20.4, libnode.so per ABI)
   `src/mobile-engine.js` for the folder listing and search, the same functions in `www/app.js` for the
   playlist), not with `localeCompare(…, { numeric: true })`: the V8 inside nodejs-mobile has no ICU
   data, so those options are silently ignored on the phone and the order would differ from the
-  desktop. `songKey` reads a song name into `{ no, artist, title }` — a leading track number, and the
-  artist and title of an `Artist - Title` name — so ordering does not depend on numbering; folders
-  are always first, other file types keep their plain name order.
+  desktop. `songParts` reads a song into album order: the tags first (`album`, `albumArtist`, `disc`,
+  `track`, `title`, `artist`), then what the file name says (a leading track number, and the artist
+  and title of an `Artist - Title` name). `songCompare` sorts albums by album artist + album and
+  tracks inside an album by disc, track number and title; songs without an album go next by track
+  number, then by title; folders are always first and other file types keep their plain name order.
+- Song tags are read from the file itself through `src/covers.js` parsers (`parseID3` for MP3,
+  `parseFLAC` for FLAC, `parseMP4` / `parseMP4Tail` for M4A/MP4 — the `moov` atom is looked for at the
+  start and, when it is not there, in the last bytes of the file): `TIT2`/`TPE1`/`TALB`/`TPE2`/`TRCK`/
+  `TPOS` (ID3v2.2 names too), `TITLE`/`ARTIST`/`ALBUM`/`ALBUMARTIST`/`TRACKNUMBER`/`DISCNUMBER`
+  (Vorbis comments), `©nam`/`©ART`/`©alb`/`aART`/`trkn`/`disk` (MP4 `ilst`). Listing and search read
+  only the head (24 KiB, grown up to 2 MiB when the file has tags but no track number yet) and up to
+  4 files at a time, and cache the result in `<data>/tags/<sha1(path)>.json` keyed by size + mtime
+  (cleared on sign-out); encrypted files are read through the vault like everything else. `_placeItems`
+  then labels every song in the listing and of the search results (`item.place`: `Discovery 3`,
+  `The Wall 2-1`, `Docs 2/5`) for the player subtitle and the media notification.
 - Playback uses the WebView's own `<video>` / `<audio>` element pointed at `/api/stream?path=…&t=…`.
   That endpoint sends `Accept-Ranges: bytes` and answers `Range` requests with `206 Partial Content`
   (or `416`), mapping the requested byte range onto the Telegram parts of the file and reading only
@@ -211,7 +231,7 @@ keytool -genkeypair -v -keystore tele2drive-release.keystore -alias tele2drive \
 ## Tests
 
 ```powershell
-npm test                      # backend: 32 integration checks, no network, no Telegram account needed
+npm test                      # backend: 33 integration checks, no network, no Telegram account needed
 
 # UI (headless Chrome at phone size, against the same fake backend):
 npm run test:ui:server        # terminal 1: serves the real backend + Web UI on 127.0.0.1:47995
@@ -232,9 +252,15 @@ npm run test:ui               # terminal 2: drives it with Chrome DevTools, 23 c
   network in tests) building its query from tags or from the file name, cache hits and "no cover"
   misses (`204`), `refresh=1`, a failing lookup, non-audio files never being looked up, the vault
   lock closing the endpoint, `src/covers.js` parsing/matching unit checks
-  (`test/media-fixtures.js` builds the PNG / ID3 / FLAC files in memory), and the listing/search
-  order: folders first, natural numbers (`1`, `2`, `10`) ignoring case and accents, and the song
-  order without numbers (`Zz Top - Aardvark` before `Adele - Hello` because of the titles).
+  (`test/media-fixtures.js` builds the PNG / ID3 / FLAC / M4A files in memory), and the listing/search
+  order: folders first, natural numbers (`1`, `2`, `10`) ignoring case and accents, and album order
+  from the tags - an `/Albums` folder of oddly named MP3, FLAC and M4A files is listed by album,
+  disc and track (`parseID3`/`parseFLAC`/`parseMP4`/`parseMP4Tail` read `TRCK`/`TPOS`,
+  `TRACKNUMBER`/`DISCNUMBER`, `trkn`/`disk`, including an M4A whose `moov` sits at the end of the
+  file); tags ride on the listing items, are cached in `<data>/tags`, and search results use the
+  same album order. The UI test plays a folder of WAV files plus two tagged album M4A files
+  uploaded last and checks the playlist opens in album order with the `Docs n/N` / album place in
+  the subtitle.
   A static check also scans
   the phone-side sources (`main.js`, `src/*.js`) for Unicode property escapes (`\p{…}`): the V8 build
   inside nodejs-mobile has no ICU data and fails to *compile* such a regex, which is a SyntaxError
@@ -318,9 +344,16 @@ docs/screenshots/                            README images
   some exotic variants often have no decoder and show the "can't be shown here" message — download
   and open them in the gallery instead. Pictures are streamed whole (no zoom-into-detail tiles), so a
   very large photo takes a moment to appear on a slow connection.
-- Album cover lookup needs an internet connection; without one only covers embedded in MP3/FLAC
-  files are shown. Embedded art is read from MP3 (ID3v2.2–2.4) and FLAC files only — not from M4A/MP4
-  or OGG/Opus tags — and other formats fall back to the online lookup by file name. The public
+- Album cover lookup needs an internet connection; without one only covers embedded in MP3/FLAC/M4A
+  files are shown. Embedded art is read from MP3 (ID3v2.2-2.4), FLAC and M4A/MP4 (`covr`) files -
+  not from OGG/Opus tags - and other formats fall back to the online lookup by file name.
+- Album order comes from the tags inside MP3, FLAC and M4A/MP4 files. WAV/AIFF/OGG/Opus files and
+  untagged files carry no tags this app reads, so they are ordered by the number in their name
+  (`01 - Intro.mp3`, `CD1-03 Intro.mp3`) or, without one, by title. A multi-disc album is only kept
+  together when its files share the same album tag (or album artist + album). Only the first
+  24 KiB of each song is read to find its tags (more for a file whose tags sit further in, up to
+  2 MiB, or at the very end for M4A), so a first listing of a large music folder is a little slower
+  than before; later listings come from the on-phone tag cache. The public
   iTunes Search and Deezer endpoints are free and need no key but are rate-limited and can change or
   be blocked in some regions/networks; a miss is remembered for a week (per file), and covers are
   only looked up when the audio player is opened, one song at a time. Cover cache entries are small
@@ -328,6 +361,19 @@ docs/screenshots/                            README images
 
 ## Changes
 
+- **1.2.4** - songs now play in **album order**, taken from the tags inside the files instead of
+  their names. Albums are grouped by album artist + album, and inside an album the songs follow the
+  disc number and track number (`TRCK`/`TPOS` in MP3, `TRACKNUMBER`/`DISCNUMBER` in FLAC,
+  `trkn`/`disk` in M4A/MP4), then their title - so `Aerodynamic.m4a` (track 3) comes before
+  `Too Long.m4a` (track 10) and before a file named `01 - First.mp3` that has no album tag. Songs
+  with no album tag follow: ordered by their track number (from the tag or the name), then by title
+  as in 1.2.3. Tags are read from the head of each file (and for M4A whose `moov` is at the end, from
+  the tail), cached on the phone in `<data>/tags`, and folder listings and search results both run
+  through `_tagItems` -> `listingOrder` (now async). New `parseMP4`/`parseMP4Tail` and track/disc/
+  album-artist fields in `parseID3`/`parseFLAC` (`src/covers.js`), embedded covers for M4A too. The
+  player subtitle and the media notification's second line now say where the song sits
+  (`Daft Punk · Discovery 3`, `Tele2Drive · Docs 2/5`). WAV/OGG/Opus and untagged files keep the
+  name-based order. Tests: 33 backend checks, 23 UI checks.
 - **1.2.3** - songs no longer need track numbers to play in a sensible order. The folder listing and
   the playlist now order songs by their title, ignoring an `Artist - ` prefix, so unnumbered files
   (`Zz Top - Aardvark.mp3`, `Song.mp3`) play alphabetically by song title; names that do start with a

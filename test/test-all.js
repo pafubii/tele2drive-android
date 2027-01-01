@@ -269,6 +269,88 @@ async function step(name, fn) {
     assert.deepStrictEqual(s.data.items.filter((x) => x.path.startsWith('/Music/')).map((x) => x.name), ['Track 02.mp3', 'track 10.mp3'], 'search results use the same natural order');
   });
 
+  await step('album order: songs play in the order of the tags inside the files (album, disc, track), whatever their names are', async () => {
+    const { songCompare, songParts } = require(path.join(PROJ, 'src', 'mobile-engine.js'));
+    // ── unit: the order of two songs from tags ──
+    const byTag = (a, b) => songCompare(a, b);
+    assert.ok(byTag({ name: 'zzz.mp3', album: 'Discovery', artist: 'Daft Punk', track: 10 }, { name: 'aaa.mp3', album: 'Discovery', artist: 'Daft Punk', track: 1 }) > 0, 'track 1 before track 10 inside an album');
+    assert.ok(byTag({ name: 'x.mp3', album: 'Discovery', artist: 'Daft Punk', disc: 2, track: 1 }, { name: 'y.mp3', album: 'Discovery', artist: 'Daft Punk', disc: 1, track: 9 }) > 0, 'disc 1 before disc 2');
+    assert.ok(byTag({ name: 'a.mp3', album: 'Discovery', albumArtist: 'Daft Punk', track: 5 }, { name: 'b.mp3', album: 'Homework', albumArtist: 'Daft Punk', track: 1 }) < 0, 'albums are grouped and ordered by name');
+    assert.ok(byTag({ name: 'a.mp3', album: 'Greatest Hits', albumArtist: 'Adele', track: 1 }, { name: 'b.mp3', album: 'Greatest Hits', albumArtist: 'Queen', track: 2 }) < 0, 'the same album title by two artists stays apart');
+    assert.ok(byTag({ name: 'a.mp3', album: 'Discovery', track: 5 }, { name: 'b.mp3', track: 1 }) < 0, 'album tracks come before loose songs');
+    assert.ok(byTag({ name: '01 - First.mp3' }, { name: 'no-tag.mp3' }) < 0, 'songs without tags fall back to the name rule');
+    assert.deepStrictEqual(songParts({ name: 'whatever.mp3', album: 'Discovery', track: 7, title: 'Aerodynamic', artist: 'Daft Punk' }), { album: 'Discovery', albumArtist: 'Daft Punk', artist: 'Daft Punk', title: 'Aerodynamic', track: 7, disc: 0 });
+    assert.deepStrictEqual(songParts({ name: '03 - Daft Punk - Aerodynamic.mp3' }), { album: '', albumArtist: 'Daft Punk', artist: 'Daft Punk', title: 'Aerodynamic', track: 3, disc: 0 });
+
+    // ── parsers: ID3 TRCK/TPOS, FLAC TRACKNUMBER/DISCNUMBER, MP4 trkn/disk ──
+    const covers = require(path.join(PROJ, 'src', 'covers.js'));
+    const id3 = covers.parseID3(fx.id3Tag({ major: 3, title: 'Aerodynamic', artist: 'Daft Punk', album: 'Discovery', albumArtist: 'Daft Punk', track: '07/14', disc: '2/2' }));
+    assert.deepStrictEqual([id3.track, id3.disc, id3.albumArtist, id3.complete], [7, 2, 'Daft Punk', true]);
+    const id3v22 = covers.parseID3(fx.id3Tag({ major: 2, title: 'Old', track: '3', disc: '1' }));
+    assert.deepStrictEqual([id3v22.track, id3v22.disc], [3, 1]);
+    const fl = covers.parseFLAC(fx.flac({ title: 'Teardrop', artist: 'Massive Attack', album: 'Mezzanine', albumArtist: 'Massive Attack', track: '12/12', disc: '1/2' }));
+    assert.deepStrictEqual([fl.track, fl.disc, fl.albumArtist, fl.complete], [12, 1, 'Massive Attack', true]);
+    assert.strictEqual(covers.parseMP4(Buffer.from('not mp4 at all, just text')), null);
+    assert.strictEqual(covers.parseMP4Tail(Buffer.from('nothing here')), null);
+    const mp = covers.parseMP4(fx.m4a({ title: 'Aerodynamic', artist: 'Daft Punk', album: 'Discovery', albumArtist: 'Daft Punk', track: 3, total: 14, disc: 1 }));
+    assert.deepStrictEqual({ title: mp.title, artist: mp.artist, album: mp.album, albumArtist: mp.albumArtist, track: mp.track, disc: mp.disc, pic: mp.picture }, { title: 'Aerodynamic', artist: 'Daft Punk', album: 'Discovery', albumArtist: 'Daft Punk', track: 3, disc: 1, pic: null });
+    const endTag = fx.m4a({ title: 'Last', track: 9, bytes: 200000, moovAtEnd: true });
+    assert.strictEqual(covers.parseMP4(endTag.subarray(0, 1000)), null, 'moov at the end is not in the first bytes');
+    const fromTail = covers.parseMP4Tail(endTag.subarray(199000));
+    assert.ok(fromTail && fromTail.title === 'Last' && fromTail.track === 9, 'moov found in the last bytes: ' + JSON.stringify(fromTail && { t: fromTail.title, n: fromTail.track }));
+    const coverMp = covers.parseMP4(fx.m4a({ title: 'Art', picture: fx.png(4, 4) }));
+    assert.ok(coverMp && coverMp.picture && coverMp.picture.mime === 'image/png' && coverMp.picture.data.length > 0, 'cover in MP4 covr');
+
+    // ── end to end: a folder of files with odd names, ordered by their tags ──
+    assert.strictEqual((await post('/api/folder', { parent: '/', name: 'Albums' })).status, 200);
+    const files = {
+      // Discovery (Daft Punk) — disc 1: tracks 1, 3, 5, 10; disc 2: track 1
+      'zzz last.mp3': fx.mp3({ tag: fx.id3Tag({ major: 3, title: 'Too Long', artist: 'Daft Punk', album: 'Discovery', track: 10 }), seed: 11 }),
+      'aaa first.mp3': fx.mp3({ tag: fx.id3Tag({ major: 4, enc: 3, title: 'One More Time', artist: 'Daft Punk', album: 'Discovery', track: '1/14' }), seed: 12 }),
+      'digital love.flac': fx.flac({ title: 'Digital Love', artist: 'Daft Punk', album: 'Discovery', track: '5/14', seed: 13 }),
+      'Aerodynamic.m4a': fx.m4a({ title: 'Aerodynamic', artist: 'Daft Punk', album: 'Discovery', albumArtist: 'Daft Punk', track: 3, total: 14, seed: 14 }),
+      'bonus disc.mp3': fx.mp3({ tag: fx.id3Tag({ major: 3, title: 'Bonus', artist: 'Daft Punk', album: 'Discovery', track: 1, disc: '2/2' }), seed: 15 }),
+      // Homework (Daft Punk) — its moov (tags) sits at the END of the file
+      'end tags.m4a': fx.m4a({ title: 'Around the World', artist: 'Daft Punk', album: 'Homework', track: 2, bytes: 120000, moovAtEnd: true, seed: 16 }),
+      // no album tag: a loose song with a track number
+      'loose.mp3': fx.mp3({ tag: fx.id3Tag({ major: 3, title: 'Loose', artist: 'Nobody', track: 2 }), seed: 17 }),
+      // no tags at all: name rule
+      '07 - Numbered.mp3': fx.mp3({ bytes: 3000, seed: 18 }),
+      'Untagged.mp3': fx.mp3({ bytes: 3000, seed: 19 }),
+    };
+    for (const name of Object.keys(files)) assert.strictEqual((await upload('/Albums', name, files[name])).status, 200, 'upload ' + name);
+    const l = await get('/api/list?path=/Albums');
+    assert.strictEqual(l.status, 200);
+    const expected = ['aaa first.mp3', 'Aerodynamic.m4a', 'digital love.flac', 'zzz last.mp3', 'bonus disc.mp3', 'end tags.m4a', 'loose.mp3', '07 - Numbered.mp3', 'Untagged.mp3'];
+    assert.deepStrictEqual(l.data.items.map((x) => x.name), expected, 'album order from the tags');
+    const aer = l.data.items.find((x) => x.name === 'Aerodynamic.m4a');
+    assert.deepStrictEqual([aer.album, aer.artist, aer.title, aer.track, aer.albumArtist], ['Discovery', 'Daft Punk', 'Aerodynamic', 3, 'Daft Punk'], 'tags ride along on the listing item');
+    assert.strictEqual(l.data.items.find((x) => x.name === '07 - Numbered.mp3').track, undefined, 'a song without tags carries no tag fields');
+    // place: where the song sits in the album order (album + track, disc-track for later discs; folder n/N for loose songs)
+    const placeOf = (n) => l.data.items.find((x) => x.name === n).place;
+    assert.strictEqual(placeOf('Aerodynamic.m4a'), 'Discovery 3', 'album track place');
+    assert.strictEqual(placeOf('bonus disc.mp3'), 'Discovery 2-1', 'multi-disc place');
+    assert.strictEqual(placeOf('end tags.m4a'), 'Homework 2', 'album place (tags read from the end of the file)');
+    assert.strictEqual(placeOf('07 - Numbered.mp3'), 'Albums 2/3', 'loose songs are numbered within the folder');
+    assert.strictEqual(placeOf('Untagged.mp3'), 'Albums 3/3');
+    // tag cache on disk: one JSON per song, second listing is served from it (same order)
+    const tagDir = path.join(dataDir, 'tags');
+    const cached = fs.existsSync(tagDir) ? fs.readdirSync(tagDir) : [];
+    assert.ok(cached.length >= 7, 'tags cached in <data>/tags: ' + cached.length);
+    const again = await get('/api/list?path=/Albums');
+    assert.deepStrictEqual(again.data.items.map((x) => x.name), expected, 'order stays the same from the cache');
+    // search results are in album order and carry the tags too (so a playlist built from search matches)
+    // "mix ten" is the Discovery track 10 file; "mix three" is the loose file (track 2, no album tag)
+    for (const n of ['mix ten.mp3', 'mix three.mp3']) assert.strictEqual((await upload('/Music', n, files[n === 'mix ten.mp3' ? 'zzz last.mp3' : 'loose.mp3'])).status, 200);
+    const s = await get('/api/search?q=mix');
+    const inMusic = s.data.items.filter((x) => x.path.startsWith('/Music/'));
+    assert.deepStrictEqual(inMusic.map((x) => x.name), ['mix ten.mp3', 'mix three.mp3'], 'search uses the album order: album-tagged song first, then loose by track number (not by file name)');
+    assert.strictEqual(inMusic[0].album, 'Discovery');
+    assert.strictEqual(inMusic[0].track, 10);
+    assert.strictEqual(inMusic[1].album, undefined);
+    assert.strictEqual(inMusic[1].track, 2);
+  });
+
   await step('rename a file (index only, no re-upload)', async () => {
     const msgBefore = fake.__state.msgs.size;
     const r = await post('/api/rename', { path: '/Docs/hello.txt', newName: 'hi.txt' });
@@ -361,8 +443,9 @@ async function step(name, fn) {
     assert.strictEqual(b.status, 200, JSON.stringify(b.data));
     assert.strictEqual(b.data.state.status, 'connected');
     assert.strictEqual(b.data.state.stats.files, beforeLogoutFiles, 'files restored from Telegram');
-    // hello.txt, sub/note.txt, olá mundo.bin and the 8 files of /Music (listing-order test)
-    assert.strictEqual(beforeLogoutFiles, 11);
+    // hello.txt, sub/note.txt, olá mundo.bin, the 8 + 2 files of /Music (listing-order and tag tests)
+    // and the 9 files of /Albums (album-order test)
+    assert.strictEqual(beforeLogoutFiles, 22);
     const l = await get('/api/list?path=/Documents');
     assert.deepStrictEqual(l.data.items.map((x) => x.name).sort(), ['hello.txt', 'sub']);
     assert.strictEqual((await download('/Documents/hello.txt')).buf.toString(), 'HELLO WORLD');
