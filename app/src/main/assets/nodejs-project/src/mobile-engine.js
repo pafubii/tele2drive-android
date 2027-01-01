@@ -15,7 +15,7 @@ const cifra = require('./cifra');
 const { parseID3, parseFLAC, id3TotalSize, sniffImageMime, parseTrackName, lookupOnline } = require('./covers');
 
 const PART_SIZE = 1900 * 1024 * 1024; // same 1900 MiB part limit as src/webdav.js
-const VERSION = '1.2.1';
+const VERSION = '1.2.2';
 const COVER_MAX = 8 * 1024 * 1024; // largest cover image accepted (embedded or downloaded)
 const COVER_MISS_TTL = 7 * 24 * 3600 * 1000; // "no cover found" is remembered for a week
 const COVER_AUDIO_EXT = new Set(['mp3', 'm4a', 'm4b', 'aac', 'wav', 'flac', 'ogg', 'oga', 'opus', 'wma', 'aif', 'aiff']); // only songs have covers
@@ -43,6 +43,43 @@ const STREAM_MIME = {
 function streamMime(name) {
   const m = /\.([a-z0-9]+)$/i.exec(String(name || ''));
   return (m && STREAM_MIME[m[1].toLowerCase()]) || 'application/octet-stream';
+}
+
+// Natural, locale-independent name order. The phone's V8 has no ICU data, so localeCompare's
+// numeric / case-insensitive options do nothing there; this plain-JS comparator gives the same
+// order everywhere: digit runs compare as numbers ("2 - Song" before "10 - Song"), text compares
+// case-insensitively with accents folded, and the raw name breaks ties ("01" before "1").
+function foldName(s) {
+  let t = String(s == null ? '' : s);
+  try { t = t.normalize('NFD').replace(/[\u0300-\u036f]/g, ''); } catch (e) {} // normalize() unavailable: accents are not folded
+  return t.toLowerCase();
+}
+function naturalCompare(a, b) {
+  const ra = String(a == null ? '' : a), rb = String(b == null ? '' : b);
+  const xa = foldName(ra).match(/\d+|\D+/g) || [];
+  const xb = foldName(rb).match(/\d+|\D+/g) || [];
+  const n = Math.min(xa.length, xb.length);
+  for (let i = 0; i < n; i++) {
+    const ca = xa[i], cb = xb[i];
+    const da = ca.charCodeAt(0) >= 48 && ca.charCodeAt(0) <= 57;
+    const db = cb.charCodeAt(0) >= 48 && cb.charCodeAt(0) <= 57;
+    let d = 0;
+    if (da && db) {
+      const ta = ca.replace(/^0+/, ''), tb = cb.replace(/^0+/, '');
+      d = ta.length !== tb.length ? ta.length - tb.length : (ta < tb ? -1 : ta > tb ? 1 : 0);
+    } else if (da !== db) {
+      d = da ? -1 : 1; // numbers before letters, like "01 - Intro" before "Apple"
+    } else {
+      d = ca < cb ? -1 : ca > cb ? 1 : 0;
+    }
+    if (d) return d;
+  }
+  if (xa.length !== xb.length) return xa.length - xb.length;
+  return ra < rb ? -1 : ra > rb ? 1 : 0;
+}
+/** Folder listing / search order: folders first, then songs and files in natural name order. */
+function listingOrder(a, b) {
+  return (a.type === b.type ? 0 : a.type === 'dir' ? -1 : 1) || naturalCompare(a.name, b.name);
 }
 
 /**
@@ -584,7 +621,7 @@ class MobileEngine {
       }
       return item;
     }).filter((c) => c.name && !ehLixo(c.path));
-    items.sort((a, b) => (a.type === b.type ? 0 : a.type === 'dir' ? -1 : 1) || a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+    items.sort(listingOrder);
     return { path: node.path === '/' ? '/' : node.path, breadcrumbs: this.breadcrumbs(n), items, stats: this.index.stats() };
   }
 
@@ -598,7 +635,7 @@ class MobileEngine {
       out.push({ name: baseOf(n.path), path: n.path, type: n.type, size: n.size || 0, mtime: n.mtime || 0 });
       if (out.length >= 150) break;
     }
-    out.sort((a, b) => (a.type === b.type ? 0 : a.type === 'dir' ? -1 : 1) || a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+    out.sort(listingOrder);
     return { items: out, stats };
   }
 
@@ -1119,4 +1156,4 @@ class MobileEngine {
   }
 }
 
-module.exports = { MobileEngine, normalizaTelefone, PART_SIZE, streamMime, parseRange };
+module.exports = { MobileEngine, normalizaTelefone, PART_SIZE, streamMime, parseRange, naturalCompare };

@@ -61,6 +61,15 @@ so uninstall the release build first (Android refuses to update an app with a di
   picture), otherwise one looked up online by artist and title (iTunes Search, then Deezer) using the
   file's tags or its name (`Artist - Title.mp3`). Found covers are cached on the phone; when there is
   none the music-note icon stays.
+- **Songs play as a playlist** – opening a song plays the audio files of the open folder (or of the
+  search results) as a list, in natural track order: `02 - Song` comes before `10 - Song`, whatever
+  order the files were uploaded in. When a song finishes the next one starts by itself and the last
+  one stops instead of looping. The buttons under the progress bar go to the previous song (back to
+  the start of the current one first), play/pause, and the next song.
+- **Background play** – the song keeps playing when you leave the app, switch to another app or lock
+  the screen. A media notification shows the song, artist, album art and the previous / play-pause /
+  next buttons; the lock screen and Bluetooth/headset controls work too. Closing the player (X or
+  back), or leaving the app (the process ends), stops playback and removes the notification.
 - **Photos** – tap a picture and choose *View photo*. It opens full-screen straight from Telegram
   (nothing is saved first; encrypted pictures are decrypted on the fly). Swipe left/right, use the
   arrow buttons, the keyboard arrows, or the ◀ ▶ buttons to move through the pictures of the folder
@@ -89,9 +98,22 @@ Node.js 18.20.4 runtime (nodejs-mobile v18.20.4, libnode.so per ABI)
 
 - `app/src/main/java/.../MainActivity.java` – a plain `android.app.Activity` with a WebView, an overlay
   while the engine starts, and a small JS bridge: `startDownload(url, name, kind)`, `openExternal(url)`,
-  `setKeepAwake(on)`, `platform()`. Downloads only accept URLs on the local `127.0.0.1:<port>` server.
-  It also hosts the fullscreen video view (`WebChromeClient.onShowCustomView`) and sends the back
-  button to it before the page.
+  `setKeepAwake(on)`, `setPlayback(json)`, `stopPlayback()`, `platform()`. Downloads only accept URLs on
+  the local `127.0.0.1:<port>` server. It also hosts the fullscreen video view
+  (`WebChromeClient.onShowCustomView`) and sends the back button to it before the page.
+- Background play: the page reports the audio player's state (song, artist, position, whether there is
+  a next/previous song, the cover URL) through `T2D.setPlayback`; `PlaybackService` runs as a
+  `mediaPlayback` foreground service with a `MediaSession`, so the process (with the WebView that
+  decodes the audio) stays alive while the app is in the background or the screen is off, and shows the
+  media notification with the album art fetched from `/api/cover` on the local server. Notification and
+  lock-screen buttons come back as `window.T2DPlayer('play'|'pause'|'toggle'|'next'|'prev'|'seek',
+  ms)` through `PlaybackBus`. `MainActivity.onPause` does not pause the WebView while that service is
+  active, so the running song and the automatic advance to the next track keep working off-screen.
+  `T2D.stopPlayback` (called when the player closes) removes the notification and ends the service.
+- Song order is computed in plain JavaScript (`naturalCompare` in `src/mobile-engine.js` for the folder
+  listing and search, the same function in `www/app.js` for the playlist), not with
+  `localeCompare(…, { numeric: true })`: the V8 inside nodejs-mobile has no ICU data, so those options
+  are silently ignored on the phone and the order would differ from the desktop.
 - Playback uses the WebView's own `<video>` / `<audio>` element pointed at `/api/stream?path=…&t=…`.
   That endpoint sends `Accept-Ranges: bytes` and answers `Range` requests with `206 Partial Content`
   (or `416`), mapping the requested byte range onto the Telegram parts of the file and reading only
@@ -182,11 +204,11 @@ keytool -genkeypair -v -keystore tele2drive-release.keystore -alias tele2drive \
 ## Tests
 
 ```powershell
-npm test                      # backend: 31 integration checks, no network, no Telegram account needed
+npm test                      # backend: 32 integration checks, no network, no Telegram account needed
 
 # UI (headless Chrome at phone size, against the same fake backend):
 npm run test:ui:server        # terminal 1: serves the real backend + Web UI on 127.0.0.1:47995
-npm run test:ui               # terminal 2: drives it with Chrome DevTools, 22 checks, screenshots -> test/.out/shots
+npm run test:ui               # terminal 2: drives it with Chrome DevTools, 23 checks, screenshots -> test/.out/shots
 ```
 
 - `test/test-all.js` runs the real HTTP server + `MobileEngine` in-process against `test/fake-telegram.js`
@@ -202,8 +224,10 @@ npm run test:ui               # terminal 2: drives it with Chrome DevTools, 22 c
   files read through the vault and cached on disk, the online lookup (with a fake transport — no
   network in tests) building its query from tags or from the file name, cache hits and "no cover"
   misses (`204`), `refresh=1`, a failing lookup, non-audio files never being looked up, the vault
-  lock closing the endpoint, and `src/covers.js` parsing/matching unit checks
-  (`test/media-fixtures.js` builds the PNG / ID3 / FLAC files in memory). A static check also scans
+  lock closing the endpoint, `src/covers.js` parsing/matching unit checks
+  (`test/media-fixtures.js` builds the PNG / ID3 / FLAC files in memory), and the listing/search
+  order: folders first, then natural track order (`1`, `2`, `10`) ignoring case and accents.
+  A static check also scans
   the phone-side sources (`main.js`, `src/*.js`) for Unicode property escapes (`\p{…}`): the V8 build
   inside nodejs-mobile has no ICU data and fails to *compile* such a regex, which is a SyntaxError
   for the whole file (this broke 1.2.0 on real phones, so the check keeps it from coming back).
@@ -223,16 +247,25 @@ npm run test:ui               # terminal 2: drives it with Chrome DevTools, 22 c
   button or the X closes the viewer and releases keep-awake. Album cover: the UI test server stubs
   the online lookup for one song name only, so the player shows the cover fetched from `/api/cover`
   (blob image over the music-note icon) for that song while `tone.wav` answers `204` and keeps the
-  music-note fallback.
+  music-note fallback. Playlist: three WAV songs uploaded out of order (`02`, `10`, `01`) are listed in
+  track order; opening the first one shows "1 of 5", plays it, and when the 0.4 s song ends the player
+  moves to `02 - Second.wav` on its own, with the `T2D.setPlayback` state following it; the next and
+  previous buttons, the play/pause button, and `window.T2DPlayer('pause'|'play'|'next'|'prev')` (the
+  notification controls) all steer the same player; the playlist runs through to the last song and
+  stops there; closing the player calls `T2D.stopPlayback`.
 - Neither test runs the APK on a device. On-device behaviour of `libnode.so` start-up, the WebView file
   chooser, DownloadManager, notifications, real video/audio codecs in the phone's WebView, fullscreen
   video, touch zoom/swipe feel, real photo codecs, reachability of the cover catalogues and playback
-  smoothness over a real Telegram connection are not covered by automation.
+  smoothness over a real Telegram connection are not covered by automation. The UI test drives the
+  playlist and the notification commands in a desktop Chrome with a stubbed bridge; the
+  foreground-service notification, lock-screen controls and playback with the screen locked can only be
+  checked on a phone.
 
 ## Project layout
 
 ```
-app/src/main/java/com/freecode/tele2drive/   MainActivity (WebView shell, bridge, downloads), Tele2DriveApp
+app/src/main/java/com/freecode/tele2drive/   MainActivity (WebView shell, bridge, downloads), PlaybackService
+                                             (background audio notification + MediaSession), PlaybackBus, Tele2DriveApp
 app/src/main/cpp/                            native-lib.cpp (JNI → node::Start), CMakeLists.txt, libnode/ (fetched headers)
 app/src/main/jniLibs/<abi>/libnode.so        nodejs-mobile v18.20.4 runtime (fetched)
 app/src/main/assets/nodejs-project/          mobile backend (main.js, src/) + web UI (www/) + package.json/lock
@@ -257,8 +290,15 @@ docs/screenshots/                            README images
   WebM, MP3, M4A/AAC, OGG/Opus, WAV and (on most phones) FLAC play directly. Containers the WebView has
   no decoder for — typically AVI, WMV, FLV, some MKV/AC3 files, or exotic audio codecs — show a message
   in the player; use its download button and open the file in another app then.
-- Playback continues while the screen is on; leaving the app (home / switching apps) ends the process,
-  as noted above, so audio does not keep playing in the background.
+- Audio keeps playing in the background while the music player is open (a `mediaPlayback` foreground
+  service with its notification). Closing the player, or swiping the app away from the recent apps
+  screen, stops playback — the audio is decoded by the page, so the app's process has to stay alive.
+  Video playback is not meant to continue off-screen; leaving the app pauses it.
+- The notification's album art is fetched once per song from the local server; when a song has no
+  cover the notification shows the app icon instead.
+- Some phones (Xiaomi, Huawei, Samsung in "deep sleep") may stop background work to save power; if
+  audio stops with the screen off, allow Tele2Drive to run in the background in the phone's battery
+  settings.
 - Seeking asks Telegram for the needed bytes, so the wait after a jump depends on the connection —
   usually a second or two, longer for 4K files. Watched data is not stored on the phone; only the
   first and last 1 MiB chunk of a file are kept in the engine's existing on-disk preview cache, which
@@ -278,6 +318,21 @@ docs/screenshots/                            README images
 
 ## Changes
 
+- **1.2.2** - background play, song order and continuous playback. The music player now builds a
+  playlist from the audio files of the open folder (or search results) in natural track order
+  (`02 - Song` before `10 - Song`, whatever order the files were uploaded in) and starts the next song
+  when one ends, stopping on the last one. New previous / play-pause / next buttons under the progress
+  bar, and the player's subtitle shows the place in the playlist ("2 of 5"). Audio keeps playing when
+  the app is in the background or the screen is locked: a new `PlaybackService` runs as a
+  `mediaPlayback` foreground service with a `MediaSession` and a media notification (title, artist,
+  album art, previous/play-pause/next); its buttons and the lock-screen controls drive the page's
+  player through `window.T2DPlayer(...)`, and `MainActivity` no longer pauses the WebView while it is
+  active. New bridge calls `setPlayback(json)` / `stopPlayback()`; new permissions
+  `FOREGROUND_SERVICE` and `FOREGROUND_SERVICE_MEDIA_PLAYBACK`. The folder listing and search now sort
+  with a plain-JS natural comparator (`naturalCompare`) instead of `localeCompare` with numeric
+  options, which the phone's V8 ignores because it has no ICU data. Tests: 32 backend checks, 23 UI
+  checks. The background playback on a real phone (notification, lock screen, battery behaviour) was
+  not verified with this release — it was built and published without a device attached.
 - **1.2.1** - fixes the app closing right after the "Starting Tele2Drive" screen on 1.2.0. The
   album-art code split song and artist words with a Unicode property-escape regex
   (`/[^\p{L}\p{N}]+/gu`), which needs ICU data the V8 build inside nodejs-mobile does not have: on the

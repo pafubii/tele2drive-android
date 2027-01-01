@@ -121,6 +121,8 @@ public class MainActivity extends Activity {
         }
 
         buildUi();
+        // Media notification / lock-screen buttons -> the page's audio player.
+        PlaybackBus.setListener((cmd, value) -> ui.post(() -> deliverPlaybackCommand(cmd, value)));
         boolean debuggable = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         WebView.setWebContentsDebuggingEnabled(debuggable);
         configureWebView();
@@ -388,10 +390,42 @@ public class MainActivity extends Activity {
             });
         }
 
+        /**
+         * The page's audio player reports what it is doing (JSON: state, title, artist, positionMs,
+         * durationMs, hasNext, hasPrev, cover). Starting it brings up the playback notification and
+         * keeps the app alive in the background; later calls only update the notification.
+         */
+        @JavascriptInterface
+        public void setPlayback(final String json) {
+            PlaybackService.update(getApplicationContext(), json);
+        }
+
+        /** The in-app audio player closed: remove the notification and stop playback in the background. */
+        @JavascriptInterface
+        public void stopPlayback() {
+            PlaybackService.stop(getApplicationContext());
+        }
+
         @JavascriptInterface
         public String platform() {
             return "android";
         }
+    }
+
+    /** Base URL of the local engine (used outside the activity, e.g. for the notification's cover). */
+    static String localBaseUrl() {
+        int p = sPort;
+        return p > 0 ? "http://127.0.0.1:" + p : "";
+    }
+
+    /** Runs a command from the media notification / lock-screen controls in the page's player. */
+    private void deliverPlaybackCommand(String cmd, long value) {
+        WebView w = webView;
+        if (destroyed || w == null || cmd == null) return;
+        String js = "window.T2DPlayer && window.T2DPlayer(" + org.json.JSONObject.quote(cmd) + "," + value + ")";
+        try {
+            w.evaluateJavascript(js, null);
+        } catch (Throwable ignored) {}
     }
 
     // ---------------------------------------------------------------- Fullscreen video / keep awake
@@ -864,7 +898,12 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
-        if (webView != null) { try { webView.onPause(); } catch (Throwable ignored) {} }
+        // While the music player is active the WebView keeps running (not paused) so the song keeps
+        // playing in the background, the next track starts when one ends, and the notification's
+        // buttons reach the page. PlaybackService keeps the process alive as a foreground service.
+        if (webView != null && !PlaybackService.isActive()) {
+            try { webView.onPause(); } catch (Throwable ignored) {}
+        }
         super.onPause();
     }
 
@@ -896,6 +935,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        PlaybackBus.setListener(null);
+        // The audio lives in this activity's WebView: once it is going away, so is playback.
+        PlaybackService.stop(getApplicationContext());
         if (customView != null) {
             View v = customView;
             customView = null;

@@ -233,6 +233,28 @@ async function step(name, fn) {
     assert.strictEqual((await get('/api/search?q=o')).data.items.length, 0);
   });
 
+  await step('listing and search: folders first, songs in natural track order ("2" before "10", case and accents ignored)', async () => {
+    // Plain-JS comparator, so the phone's V8 (no ICU data, localeCompare options do nothing there) gives the same order.
+    const { naturalCompare } = require(path.join(PROJ, 'src', 'mobile-engine.js'));
+    assert.ok(naturalCompare('2 - Two.mp3', '10 - Ten.mp3') < 0, '"2" sorts before "10"');
+    assert.ok(naturalCompare('track 10.mp3', 'Track 02.mp3') > 0, 'numbers compare as numbers inside names');
+    assert.ok(naturalCompare('apple.mp3', 'Banana.mp3') < 0, 'case is ignored');
+    assert.ok(naturalCompare('cafe.mp3', 'caf\u00e9.mp3') < 0 && naturalCompare('caf\u00e9.mp3', 'cote.mp3') < 0 && naturalCompare('cote.mp3', 'co\u0302te.mp3') < 0 && naturalCompare('co\u0302te.mp3', 'cotf.mp3') < 0, 'accents are folded before comparing (raw name breaks ties)');
+    assert.strictEqual(naturalCompare('song.mp3', 'song.mp3'), 0);
+    assert.strictEqual((await post('/api/folder', { parent: '/', name: 'Music' })).status, 200);
+    assert.strictEqual((await post('/api/folder', { parent: '/Music', name: 'Extras' })).status, 200);
+    // uploaded out of order on purpose
+    for (const name of ['10 - Ten.mp3', 'track 10.mp3', 'banana.mp3', '2 - Two.mp3', 'Track 02.mp3', '\u00c9clair.mp3', '1 - One.mp3', 'Apple.mp3']) {
+      assert.strictEqual((await upload('/Music', name, 'x')).status, 200, 'upload ' + name);
+    }
+    const l = await get('/api/list?path=/Music');
+    assert.strictEqual(l.status, 200);
+    assert.deepStrictEqual(l.data.items.map((x) => x.name), ['Extras', '1 - One.mp3', '2 - Two.mp3', '10 - Ten.mp3', 'Apple.mp3', 'banana.mp3', '\u00c9clair.mp3', 'Track 02.mp3', 'track 10.mp3']);
+    assert.strictEqual(l.data.items[0].type, 'dir', 'folders stay first');
+    const s = await get('/api/search?q=track');
+    assert.deepStrictEqual(s.data.items.filter((x) => x.path.startsWith('/Music/')).map((x) => x.name), ['Track 02.mp3', 'track 10.mp3'], 'search results use the same natural order');
+  });
+
   await step('rename a file (index only, no re-upload)', async () => {
     const msgBefore = fake.__state.msgs.size;
     const r = await post('/api/rename', { path: '/Docs/hello.txt', newName: 'hi.txt' });
@@ -325,7 +347,8 @@ async function step(name, fn) {
     assert.strictEqual(b.status, 200, JSON.stringify(b.data));
     assert.strictEqual(b.data.state.status, 'connected');
     assert.strictEqual(b.data.state.stats.files, beforeLogoutFiles, 'files restored from Telegram');
-    assert.strictEqual(beforeLogoutFiles, 3);
+    // hello.txt, sub/note.txt, olá mundo.bin and the 8 files of /Music (listing-order test)
+    assert.strictEqual(beforeLogoutFiles, 11);
     const l = await get('/api/list?path=/Documents');
     assert.deepStrictEqual(l.data.items.map((x) => x.name).sort(), ['hello.txt', 'sub']);
     assert.strictEqual((await download('/Documents/hello.txt')).buf.toString(), 'HELLO WORLD');

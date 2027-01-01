@@ -15,6 +15,9 @@ const ICONS = {
   unlock: '<rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V8a4 4 0 0 1 7.5-2"/>',
   download: '<path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 20h16"/>',
   play: '<path d="M7 4.8v14.4a.8.8 0 0 0 1.2.7l12-7.2a.8.8 0 0 0 0-1.4l-12-7.2a.8.8 0 0 0-1.2.7z" fill="currentColor" stroke="none"/>',
+  pause: '<rect x="6" y="5" width="4" height="14" rx="1.2" fill="currentColor" stroke="none"/><rect x="14" y="5" width="4" height="14" rx="1.2" fill="currentColor" stroke="none"/>',
+  skipBack: '<path d="M19 5.6v12.8L9.5 12z" fill="currentColor" stroke="none"/><path d="M5.5 5v14"/>',
+  skipForward: '<path d="M5 5.6v12.8L14.5 12z" fill="currentColor" stroke="none"/><path d="M18.5 5v14"/>',
   upload: '<path d="M12 21V9m0 0 4.5 4.5M12 9l-4.5 4.5M4 4h16"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/>',
@@ -480,8 +483,15 @@ function downloadItem(item) {
 // Video and audio play straight from the drive: the <video>/<audio> element reads /api/stream,
 // which sends only the requested byte range from Telegram (decrypting on the fly if needed), so
 // nothing has to be downloaded to the phone first and seeking works like on the desktop.
+// Songs play as a playlist: the audio files of the open folder (or of the search results) in
+// natural track order, "02 - Song" before "10 - Song". When a song finishes the next one starts by
+// itself; the previous / next buttons skip through the list. On Android the page tells the native
+// shell what is playing (T2D.setPlayback), so playback keeps going when the app is in the
+// background or the screen is off, and the media notification's controls come back through
+// window.T2DPlayer(command).
 const PLAYABLE = new Set(['video', 'audio']);
 function playerSupported(item) { return !!(item && item.type === 'file' && !item.empty && PLAYABLE.has(kindOf(item.name))); }
+function songSupported(item) { return !!(item && item.type === 'file' && !item.empty && kindOf(item.name) === 'audio'); }
 function playerMsg(text, isInfo) {
   const el = $('playerMsg');
   el.textContent = text || '';
@@ -495,6 +505,157 @@ function mediaErrorText(code, kind) {
   if (code === 2) return 'The stream from Telegram was interrupted. Check your connection and try again.';
   return 'Playback failed. Check your connection and try again.';
 }
+// Same natural order as the engine's listing (plain JS, so it behaves the same on the phone's
+// WebView and in the tests): digit runs compare as numbers, text ignores case and accents, the raw
+// name breaks ties.
+function foldName(s) {
+  let t = String(s == null ? '' : s);
+  try { t = t.normalize('NFD').replace(/[\u0300-\u036f]/g, ''); } catch {}
+  return t.toLowerCase();
+}
+function naturalCompare(a, b) {
+  const ra = String(a == null ? '' : a), rb = String(b == null ? '' : b);
+  const xa = foldName(ra).match(/\d+|\D+/g) || [];
+  const xb = foldName(rb).match(/\d+|\D+/g) || [];
+  const n = Math.min(xa.length, xb.length);
+  for (let i = 0; i < n; i++) {
+    const ca = xa[i], cb = xb[i];
+    const da = ca.charCodeAt(0) >= 48 && ca.charCodeAt(0) <= 57;
+    const db = cb.charCodeAt(0) >= 48 && cb.charCodeAt(0) <= 57;
+    let d = 0;
+    if (da && db) {
+      const ta = ca.replace(/^0+/, ''), tb = cb.replace(/^0+/, '');
+      d = ta.length !== tb.length ? ta.length - tb.length : (ta < tb ? -1 : ta > tb ? 1 : 0);
+    } else if (da !== db) {
+      d = da ? -1 : 1;
+    } else {
+      d = ca < cb ? -1 : ca > cb ? 1 : 0;
+    }
+    if (d) return d;
+  }
+  if (xa.length !== xb.length) return xa.length - xb.length;
+  return ra < rb ? -1 : ra > rb ? 1 : 0;
+}
+/** The playlist for a song: every playable song of the open folder (or search results), in order. */
+function playerPlaylist(item) {
+  if (!songSupported(item)) return [item];
+  const src = (S.search.length >= 2 && S.searchResults) ? S.searchResults : ((S.listing && S.listing.items) || []);
+  const songs = src.filter(songSupported);
+  if (!songs.some((x) => x.path === item.path)) songs.push(item);
+  return songs.slice().sort((a, b) => naturalCompare(a.name, b.name));
+}
+function trackTitle(item) { return String(item && item.name || '').replace(/\.[a-z0-9]{1,5}$/i, '') || 'Tele2Drive'; }
+/**
+ * Tells the Android shell what the audio player is doing (foreground service notification, media
+ * session). A no-op in a plain browser. `state` is playing / paused / stopped.
+ */
+function playbackBridge(state, extra) {
+  const pl = S.player;
+  if (!pl || pl.kind !== 'audio') return;
+  const el = pl.el;
+  const total = pl.playlist.length;
+  const msg = {
+    active: state !== 'stopped',
+    state,
+    title: trackTitle(pl.item),
+    artist: total > 1 ? `Tele2Drive · ${pl.index + 1} of ${total}` : 'Tele2Drive',
+    positionMs: Math.max(0, Math.round((el.currentTime || 0) * 1000)),
+    durationMs: isFinite(el.duration) && el.duration > 0 ? Math.round(el.duration * 1000) : 0,
+    hasNext: pl.index < total - 1,
+    hasPrev: pl.index > 0,
+    cover: pl.hasCover ? `/api/cover?path=${enc(pl.item.path)}&t=${enc(S.token)}` : '',
+  };
+  if (extra) Object.assign(msg, extra);
+  try { if (window.T2D && typeof window.T2D.setPlayback === 'function') window.T2D.setPlayback(JSON.stringify(msg)); } catch {}
+}
+function stopPlaybackBridge() {
+  try {
+    if (window.T2D && typeof window.T2D.stopPlayback === 'function') window.T2D.stopPlayback();
+    else if (window.T2D && typeof window.T2D.setPlayback === 'function') window.T2D.setPlayback(JSON.stringify({ active: false, state: 'stopped' }));
+  } catch {}
+}
+function playerSub(pl) {
+  const it = pl.item;
+  const n = pl.playlist.length;
+  const pos = pl.kind === 'audio' && n > 1 ? `${pl.index + 1} of ${n} · ` : '';
+  $('playerSub').textContent = `${pos}${formatBytes(it.size)} · streaming from Telegram${it.encrypted ? ' · decrypted on the fly' : ''}`;
+}
+function playerDownload() {
+  if (S.player) downloadItem(S.player.item);
+}
+// Buttons under the audio controls: previous / play-pause / next.
+function syncPlayerButtons(pl) {
+  if (!pl || !pl.bar) return;
+  const last = pl.playlist.length - 1;
+  const prev = pl.bar.querySelector('[data-skip="-1"]');
+  const next = pl.bar.querySelector('[data-skip="1"]');
+  const toggle = pl.bar.querySelector('[data-toggle]');
+  prev.disabled = pl.index <= 0;
+  next.disabled = pl.index >= last;
+  const paused = pl.el.paused || pl.el.ended;
+  toggle.innerHTML = ic(paused ? 'play' : 'pause', 28);
+  toggle.setAttribute('aria-label', paused ? 'Play' : 'Pause');
+}
+/** Loads playlist[index] into the player's audio element and starts it. */
+function playerLoad(index) {
+  const pl = S.player;
+  if (!pl || pl.kind !== 'audio') return;
+  if (index < 0 || index >= pl.playlist.length) return;
+  const item = pl.playlist[index];
+  pl.index = index;
+  pl.item = item;
+  $('playerName').textContent = item.name;
+  playerSub(pl);
+  pl.el.setAttribute('aria-label', item.name);
+  playerMsg('Opening from Telegram…', true);
+  // New song, new cover: back to the music note until this song's art is found.
+  cancelCoverLookup(pl);
+  pl.hasCover = false;
+  if (pl.cover) { pl.cover.innerHTML = ic('music', 64, 1.6); pl.cover.classList.remove('has-cover'); }
+  syncPlayerButtons(pl);
+  pl.el.src = `/api/stream?path=${enc(item.path)}&t=${enc(S.token)}`;
+  try {
+    const p = pl.el.play();
+    if (p && p.catch) p.catch(() => {
+      if (S.player !== pl) return;
+      syncPlayerButtons(pl);
+      playbackBridge('paused');
+      playerMsg('Tap the play button below to start this song.', true);
+    });
+  } catch {}
+  if (pl.cover) startCoverLookup(item, pl.cover);
+  playbackBridge('playing');
+}
+function playerStep(delta) {
+  const pl = S.player;
+  if (!pl || pl.kind !== 'audio' || !pl.playlist.length) return;
+  if (delta < 0 && pl.el.currentTime > 3) { try { pl.el.currentTime = 0; } catch {} return; } // restart the song first
+  const i = pl.index + delta;
+  if (i >= 0 && i < pl.playlist.length) playerLoad(i);
+}
+function playerToggle() {
+  const pl = S.player;
+  if (!pl) return;
+  if (pl.kind === 'audio' && pl.el.ended) { playerLoad(pl.index); return; }
+  if (pl.el.paused) { try { const p = pl.el.play(); if (p && p.catch) p.catch(() => {}); } catch {} }
+  else pl.el.pause();
+}
+/** Called by the Android shell for the media notification / lock-screen controls. */
+window.T2DPlayer = function (cmd, value) {
+  const pl = S.player;
+  if (!pl) return;
+  if (cmd === 'play') { if (pl.el.paused) playerToggle(); }
+  else if (cmd === 'pause') { if (!pl.el.paused) pl.el.pause(); }
+  else if (cmd === 'toggle') playerToggle();
+  else if (cmd === 'next') { if (pl.kind === 'audio') playerStep(1); }
+  else if (cmd === 'prev') { if (pl.kind === 'audio') playerStep(-1); }
+  else if (cmd === 'stop') closePlayer();
+  else if (cmd === 'seek' && isFinite(value) && value >= 0) {
+    const ms = Math.min(Number(value), isFinite(pl.el.duration) ? pl.el.duration * 1000 : Number(value));
+    try { pl.el.currentTime = ms / 1000; } catch {}
+  }
+  playbackBridge(pl.el.paused ? 'paused' : 'playing');
+};
 function openPlayer(item) {
   closeSheet();
   if (!playerSupported(item)) return;
@@ -505,17 +666,23 @@ function openPlayer(item) {
   const stage = $('playerStage');
   stage.innerHTML = '';
   stage.className = 'player-stage' + (kind === 'audio' ? ' audio' : '');
-  $('playerName').textContent = item.name;
-  $('playerSub').textContent = `${formatBytes(item.size)} · streaming from Telegram${item.encrypted ? ' · decrypted on the fly' : ''}`;
+  const playlist = playerPlaylist(item);
+  const index = Math.max(0, playlist.findIndex((x) => x.path === item.path));
   let el;
   let cover = null;
+  let bar = null;
   if (kind === 'audio') {
-    const art = document.createElement('div');
-    art.className = 'player-art'; art.innerHTML = ic('music', 64, 1.6);
-    stage.appendChild(art);
-    cover = art;
+    cover = document.createElement('div');
+    cover.className = 'player-art'; cover.innerHTML = ic('music', 64, 1.6);
+    stage.appendChild(cover);
     el = document.createElement('audio');
     el.controls = true; el.preload = 'metadata';
+    bar = document.createElement('div');
+    bar.className = 'player-nav';
+    bar.innerHTML = '<button type="button" class="player-skip" data-skip="-1" aria-label="Previous song"></button><button type="button" class="player-toggle" data-toggle="1" aria-label="Pause"></button><button type="button" class="player-skip" data-skip="1" aria-label="Next song"></button>';
+    bar.querySelector('[data-skip="-1"]').innerHTML = ic('skipBack', 26);
+    bar.querySelector('[data-skip="1"]').innerHTML = ic('skipForward', 26);
+    bar.querySelector('[data-toggle]').innerHTML = ic('pause', 28);
   } else {
     el = document.createElement('video');
     el.controls = true; el.preload = 'metadata';
@@ -527,26 +694,42 @@ function openPlayer(item) {
   const mine = () => S.player && S.player.el === el;
   el.addEventListener('loadedmetadata', () => { if (mine()) playerMsg(''); });
   el.addEventListener('canplay', () => { if (mine()) playerMsg(''); });
-  el.addEventListener('playing', () => { if (mine()) playerMsg(''); });
+  el.addEventListener('playing', () => { if (!mine()) return; playerMsg(''); syncPlayerButtons(S.player); playbackBridge('playing'); });
+  el.addEventListener('play', () => { if (!mine()) return; syncPlayerButtons(S.player); });
+  // (a 'pause' from swapping in the next song's source is ignored: the element is already playing again)
+  el.addEventListener('pause', () => { if (!mine() || !el.paused || el.ended) return; syncPlayerButtons(S.player); playbackBridge('paused'); });
+  el.addEventListener('seeked', () => { if (mine() && S.player.kind === 'audio' && !el.paused) playbackBridge('playing'); });
+  el.addEventListener('ended', () => {
+    if (!mine()) return;
+    const pl = S.player;
+    // The song finished: start the next one of the playlist; the last song just stops.
+    if (pl.kind === 'audio' && pl.index < pl.playlist.length - 1) playerLoad(pl.index + 1);
+    else { syncPlayerButtons(pl); playbackBridge('paused'); }
+  });
   el.addEventListener('waiting', () => { if (mine() && !el.error) playerMsg('Buffering from Telegram…', true); });
-  el.addEventListener('error', () => { if (mine()) playerMsg(mediaErrorText(el.error ? el.error.code : 0, kind)); });
-  S.player = { item, el, kind, pushed: false, coverDone: true, coverUrl: '' };
+  el.addEventListener('error', () => { if (mine()) { playerMsg(mediaErrorText(el.error ? el.error.code : 0, kind)); syncPlayerButtons(S.player); } });
+  S.player = { item, el, kind, pushed: false, coverDone: true, coverUrl: '', hasCover: false, cover, bar, playlist, index };
   stage.appendChild(el);
+  if (bar) stage.appendChild(bar);
   $('playerOverlay').classList.remove('hidden');
   playerMsg('Opening from Telegram…', true);
   // Remember the player in history so the phone's back button closes it instead of leaving the folder.
   history.pushState({ t2d: 'player' }, '', location.href);
   S.player.pushed = true;
   setKeepAwake(true);
-  el.src = `/api/stream?path=${enc(item.path)}&t=${enc(S.token)}`;
-  // Start right away; the audio/video controls work even if the browser wants a second tap.
-  try { const p = el.play(); if (p && p.catch) p.catch(() => {}); } catch {}
-  if (cover) startCoverLookup(item, cover);
+  if (kind === 'audio') playerLoad(index);
+  else {
+    $('playerName').textContent = item.name;
+    el.src = `/api/stream?path=${enc(item.path)}&t=${enc(S.token)}`;
+    // Start right away; the audio/video controls work even if the browser wants a second tap.
+    try { const p = el.play(); if (p && p.catch) p.catch(() => {}); } catch {}
+  }
 }
 function closePlayer(fromHistory) {
   const pl = S.player;
   if (!pl) return;
   S.player = null;
+  if (pl.kind === 'audio') stopPlaybackBridge();
   cancelCoverLookup(pl);
   try { pl.el.pause(); pl.el.removeAttribute('src'); pl.el.load(); } catch {}
   $('playerStage').innerHTML = '';
@@ -556,9 +739,6 @@ function closePlayer(fromHistory) {
   if (!fromHistory && pl.pushed && history.state && history.state.t2d === 'player') {
     try { history.back(); } catch {}
   }
-}
-function playerDownload() {
-  if (S.player) downloadItem(S.player.item);
 }
 // Album art: /api/cover returns a picture embedded in the song or one found by looking the song up
 // online (the engine caches it on the phone). The music-note icon stays until a cover arrives, and
@@ -583,6 +763,8 @@ function startCoverLookup(item, art) {
       img.addEventListener('load', () => {
         if (pl.coverDone || S.player !== pl) { try { URL.revokeObjectURL(url); } catch {} return; }
         art.classList.add('has-cover');
+        pl.hasCover = true;
+        if (pl.kind === 'audio') playbackBridge(pl.el.paused ? 'paused' : 'playing'); // album art for the notification
       });
       img.src = url;
       art.appendChild(img);
@@ -1335,6 +1517,15 @@ function bindEvents() {
   // Media player
   $('playerClose').addEventListener('click', () => closePlayer());
   $('playerDownload').addEventListener('click', playerDownload);
+  // Song buttons: previous / play-pause / next
+  $('playerStage').addEventListener('click', (ev) => {
+    const pl = S.player;
+    if (!pl || pl.kind !== 'audio' || !pl.bar) return;
+    const b = ev.target.closest('button');
+    if (!b || !pl.bar.contains(b) || b.disabled) return;
+    if (b.hasAttribute('data-toggle')) playerToggle();
+    else if (b.hasAttribute('data-skip')) playerStep(Number(b.dataset.skip));
+  });
 
   // Photo viewer
   $('photoClose').addEventListener('click', () => closePhoto());

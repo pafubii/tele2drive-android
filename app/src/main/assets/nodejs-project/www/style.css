@@ -289,9 +289,16 @@ button.set-row:active { background: rgba(255, 255, 255, .04); }
 .player-title span { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .player-stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; }
 .player-stage video { width: 100%; height: 100%; max-height: 100%; background: #000; outline: none; }
-.player-stage.audio { flex-direction: column; gap: 28px; padding: 12px 22px 38px; }
+.player-stage.audio { flex-direction: column; gap: 22px; padding: 12px 22px 30px; }
 .player-art { flex: none; width: 132px; height: 132px; border-radius: 38px; display: flex; align-items: center; justify-content: center; color: #f48cc4; background: radial-gradient(circle at 30% 25%, rgba(244, 114, 182, .28), rgba(42, 171, 238, .07)); border: 1px solid rgba(255, 255, 255, .07); box-shadow: 0 22px 50px rgba(0, 0, 0, .45); }
 .player-stage audio { width: 100%; max-width: 520px; }
+.player-nav { flex: none; display: flex; align-items: center; justify-content: center; gap: 22px; }
+.player-nav button { display: flex; align-items: center; justify-content: center; width: 56px; height: 56px; padding: 0; border-radius: 50%; color: #eaf3fb; background: rgba(255, 255, 255, .06); border: 1px solid rgba(255, 255, 255, .09); cursor: pointer; -webkit-tap-highlight-color: transparent; transition: background .15s, transform .1s, opacity .15s; }
+.player-nav button:active { transform: scale(.94); background: rgba(42, 171, 238, .3); }
+.player-nav button:focus-visible { outline: 2px solid var(--accent, #2aabee); outline-offset: 2px; }
+.player-nav button:disabled { opacity: .28; pointer-events: none; }
+.player-nav .player-toggle { width: 72px; height: 72px; color: #fff; border: 0; background: linear-gradient(135deg, #2aabee, #1e89c4); box-shadow: 0 12px 30px rgba(42, 171, 238, .32); }
+.player-nav .player-toggle:active { background: linear-gradient(135deg, #36b3f2, #2395d3); }
 .player-msg { flex: none; margin: 0 20px 24px; padding: 12px 14px; border-radius: 14px; background: rgba(255, 97, 115, .1); border: 1px solid rgba(255, 97, 115, .25); color: #ffb1b9; font-size: 13.5px; line-height: 1.5; text-align: center; word-break: break-word; }
 .player-msg.info { background: rgba(42, 171, 238, .09); border-color: rgba(42, 171, 238, .2); color: #b8d9ee; }
 .player-art { position: relative; overflow: hidden; }
