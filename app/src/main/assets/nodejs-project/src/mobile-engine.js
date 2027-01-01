@@ -15,7 +15,7 @@ const cifra = require('./cifra');
 const { parseID3, parseFLAC, parseMP4, parseMP4Tail, id3TotalSize, sniffImageMime, parseTrackName, lookupOnline } = require('./covers');
 
 const PART_SIZE = 1900 * 1024 * 1024; // same 1900 MiB part limit as src/webdav.js
-const VERSION = '1.2.4';
+const VERSION = '1.2.5';
 const COVER_MAX = 8 * 1024 * 1024; // largest cover image accepted (embedded or downloaded)
 const COVER_MISS_TTL = 7 * 24 * 3600 * 1000; // "no cover found" is remembered for a week
 const COVER_AUDIO_EXT = new Set(['mp3', 'm4a', 'm4b', 'aac', 'wav', 'flac', 'ogg', 'oga', 'opus', 'wma', 'aif', 'aiff']); // only songs have covers
@@ -86,12 +86,17 @@ function naturalCompare(a, b) {
 }
 // Album order for songs. The phone's V8 has no ICU data, so localeCompare's options do nothing
 // there; this plain-JS ordering gives the same result everywhere:
-//  1. Songs tagged with an album (ID3 TALB, FLAC/Vorbis ALBUM, MP4 ©alb) are grouped by album
-//     (album artist first, so "Various Artists" compilations stay apart from the same title by one
-//     artist) and play in the album's own order: disc number, then track number (TRCK / TRACKNUMBER
+//  0. The folders above a song are read as the artist and the album (folderParts): "Music" and
+//     similar library folders are skipped, "Music/<Artist>/<Album>/<song>" gives both names,
+//     "Music/<Artist>/<song>" gives the artist only, and a folder directly inside a library folder
+//     is an album folder only when the album tag names it. Tags fill in what the folders do not name.
+//  1. Songs with an album (album folder or ID3 TALB, FLAC/Vorbis ALBUM, MP4 calb) are grouped by
+//     album (album artist first, so "Various Artists" compilations stay apart from the same title by
+//     one artist) and play in the album's own order: disc number, then track number (TRCK / TRACKNUMBER
 //     / trkn), then title.
-//  2. A song with a track number but no album tag follows (by track number).
-//  3. Songs with no tags at all are ordered by name: a leading track number in the name
+//  2. Songs without an album follow, kept together by their artist folder (or album artist) and
+//     ordered by track number (tag or name), then title - the order they have in that folder.
+//  3. Songs with no folders and no tags are ordered by name: a leading track number in the name
 //     ("01 - Intro", "1. Intro", "CD1-03 Intro") counts as the track number; otherwise by song title
 //     with an "Artist - " prefix dropped ("Daft Punk - Get Lucky.mp3" is under "Get Lucky").
 // Within every group the raw file name breaks ties, so the order is always stable.
@@ -99,6 +104,63 @@ const SONG_EXT = /^(mp3|m4a|m4b|aac|wav|flac|ogg|oga|opus|wma|aif|aiff|mid|midi)
 function isSongName(name) {
   const m = /\.([a-z0-9]+)$/i.exec(String(name || ''));
   return !!(m && SONG_EXT.test(m[1]));
+}
+/**
+ * Folders above a song, from the deepest to the root: the album folder (parent), its parent (the
+ * artist folder), and the one above that. The drive root and "Music" / "Songs" style folders are
+ * not names of an artist or an album (the playlist is inside "Music/<Artist>/<Album>" most of the
+ * time), so they are skipped.
+ */
+const NOT_MUSIC_FOLDER = /^(music|musica|m\u00fasica|songs|song|audio|tracks|albums|artists|mp3|mp3s|media|my music|downloads|telegram|tele2drive)$/i;
+const DISC_FOLDER = /^(?:cd|disc|disk)[\s._-]*(\d{1,2})$/i; // "CD1", "Disc 2", "disk_1" inside an album folder
+function musicFolders(p) {
+  const parts = String(p == null ? '' : p).split('/').filter(Boolean).slice(0, -1); // without the file name
+  const out = [];
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const name = parts[i];
+    if (DISC_FOLDER.test(name.trim())) continue; // a disc subfolder is not the album or the artist
+    if (!NOT_MUSIC_FOLDER.test(foldName(name).replace(/\s+/g, ' ').trim())) out.push(name);
+  }
+  return out; // [album folder, artist folder, ...] (fewest entries: only the artist folder)
+}
+/** The disc number from a "CD1" / "Disc 2" folder directly above the song, or 0. */
+function folderDisc(p) {
+  const parts = String(p == null ? '' : p).split('/').filter(Boolean).slice(0, -1);
+  const m = parts.length >= 2 && DISC_FOLDER.exec(parts[parts.length - 1].trim());
+  return m ? Number(m[1]) : 0;
+}
+/** "Discovery (Deluxe Edition)" -> "discovery deluxe edition", for comparing a tag with a folder name. */
+function foldFolder(s) {
+  let t = String(s == null ? '' : s);
+  try { t = t.normalize('NFD').replace(/[\u0300-\u036f]/g, ''); } catch (e) {}
+  return t.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+/** True when a tag names a folder: the same words, or the shorter name as whole words of the longer one. */
+function folderMatch(tag, folder) {
+  const a = foldFolder(tag), b = foldFolder(folder);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const s = a.length <= b.length ? a : b, l = a.length <= b.length ? b : a;
+  return s.length >= 3 && (' ' + l + ' ').includes(' ' + s + ' ');
+}
+/**
+ * Where a song sits, from the folders above it (library folders like "Music" are skipped):
+ *   .../<Artist>/<Album>/<song>  ->  album = <Album>, artist = <Artist> (the folder names win)
+ *   .../<Artist>/<song>          ->  artist = <Artist>; the album comes from the tags, if any
+ *   .../<Album>/<song> (no artist folder) -> album = <Album> when the album tag names it
+ */
+function folderParts(p, tags) {
+  const f = musicFolders(p);
+  const tagAlbum = String(tags && tags.album || '').trim();
+  const tagArtist = String(tags && (tags.albumArtist || tags.artist) || '').trim();
+  const disc = folderDisc(p);
+  if (f.length >= 2) return { album: f[0], artist: f[1], disc };
+  if (f.length === 1) {
+    if (!tagAlbum) return { album: '', artist: f[0], disc }; // artist folder with loose songs
+    if (folderMatch(tagAlbum, f[0])) return { album: f[0], artist: tagArtist, disc }; // album folder, artist from the tags
+    return { album: tagAlbum, artist: f[0], disc }; // artist folder, album from the tags
+  }
+  return { album: tagAlbum, artist: tagArtist, disc };
 }
 /** { no, artist, title } for a song name: the track number when there is one, and the title. */
 function songKey(name) {
@@ -129,28 +191,38 @@ function albumLabel(a) {
 }
 /**
  * Everything the song order needs about one item: tags (album, albumArtist, artist, title, track,
- * disc — attached by the engine from the file's own tags) with the file name as the fallback.
+ * disc - attached by the engine from the file's own tags), the folders above the song
+ * (Music/<Artist>/<Album>), and the file name as the last fallback.
  */
 function songParts(a) {
   const it = a && typeof a === 'object' ? a : {};
   const k = songKey(it.name);
-  const albumArtist = String(it.albumArtist || '').trim();
+  const f = folderParts(it.path, it);
+  const tagAA = String(it.albumArtist || '').trim();
+  const tagArtist = String(it.artist || '').trim();
   return {
-    album: String(it.album || '').trim(),
-    albumArtist: albumArtist || String(it.artist || '').trim() || k.artist,
-    artist: String(it.artist || '').trim() || k.artist,
+    album: f.album || String(it.album || '').trim(),
+    albumArtist: tagAA || f.artist || tagArtist || k.artist,
+    artist: f.artist || tagArtist || k.artist,
+    looseArtist: f.artist || tagAA || tagArtist || '',
     title: String(it.title || '').trim() || k.title,
     track: posInt(it.track) || k.no || 0,
-    disc: posInt(it.disc) || 0,
+    disc: posInt(it.disc) || f.disc || 0,
   };
 }
-/** Order of two songs (see the note above). */
+/**
+ * Order of two songs (see the note above). Album tracks are grouped by album, then by disc and track
+ * number; songs without an album are grouped by the artist folder they sit in, and keep the order
+ * they have in that folder (disc, track number, title - the listing they come from is already sorted).
+ */
 function songCompare(a, b) {
   const x = songParts(a), y = songParts(b);
   const xa = !!x.album, ya = !!y.album;
   if (xa !== ya) return xa ? -1 : 1; // album tracks first
+  const ar = naturalCompare(xa ? x.albumArtist : x.looseArtist, ya ? y.albumArtist : y.looseArtist);
+  if (ar) return ar; // one artist's songs stay together (folders of loose songs, compilations)
   if (xa) {
-    const d = naturalCompare(x.albumArtist, y.albumArtist) || naturalCompare(x.album, y.album);
+    const d = naturalCompare(x.album, y.album);
     if (d) return d;
   }
   const xd = x.disc || 1, yd = y.disc || 1;
@@ -865,7 +937,8 @@ class MobileEngine {
       const k = albumLabel(it);
       const n = (seen.get(k) || 0) + 1;
       seen.set(k, n);
-      if (p.album) it.place = `${p.album} ${p.disc > 1 ? p.disc + '-' : ''}${fmtNo(p.track)}`.trimEnd();
+      if (p.album && p.track) it.place = `${p.album} ${p.disc > 1 ? p.disc + '-' : ''}${fmtNo(p.track)}`;
+      else if (p.album) it.place = `${p.album} ${n}/${total.get(k)}`; // album folder without track numbers: the order is the place
       else if ((total.get(k) || 0) > 1) it.place = `${k} ${n}/${total.get(k)}`;
     }
     return items;
@@ -1400,4 +1473,4 @@ class MobileEngine {
   }
 }
 
-module.exports = { MobileEngine, normalizaTelefone, PART_SIZE, streamMime, parseRange, naturalCompare, songCompare, songKey, songParts };
+module.exports = { MobileEngine, normalizaTelefone, PART_SIZE, streamMime, parseRange, naturalCompare, songCompare, songKey, songParts, folderParts, musicFolders, folderMatch, folderDisc };

@@ -63,21 +63,32 @@ so uninstall the release build first (Android refuses to update an app with a di
   none the music-note icon stays.
 - **Songs play as a playlist, in album order** – opening a song plays the audio files of the open
   folder (or of the search results) as a list, ordered the way the album was meant to be heard. The
-  order comes from the **tags inside the files**, not from the file names: albums are grouped by
-  album artist + album, and inside an album the songs follow the disc number and the track number
-  (`TRCK`/`TPOS` in MP3 ID3 tags, `TRACKNUMBER`/`DISCNUMBER` in FLAC, `trkn`/`disk` in M4A), then the
-  title. A song from an album therefore sits in its album's section even when its file name is just
-  `Aerodynamic.m4a`. Songs without an album tag come after the albums: a track number (from the tag,
-  or from the name as `01 - Intro.mp3` / `1. Intro.mp3` / `CD1-03 Intro.mp3`) orders them, and songs
-  with no numbering at all are ordered by title with an `Artist - ` prefix ignored. The tags are read
-  once per file (only the start of the file — or the end for `.m4a` files that store their tags there)
-  and cached on the phone. The player's subtitle shows where the song sits, e.g. `Discovery 3` or
-  `The Wall 2-1` for album tracks and `Docs 2/5` for the unnumbered songs of a folder, and the media
-  notification's second line shows the artist and that place. When a song finishes the next one
-  starts by itself and the last one stops instead of looping. The buttons under the progress bar go to
-  the previous song (back to the start of the current one first), play/pause, and the next song.
-  Files that carry no tags at all (a folder of WAV files, for example) fall back to the file-name
-  order above, so they keep working without any tagging.
+  order comes from the **folders the songs sit in** and the **tags inside the files**, not from the
+  file names:
+  - A library layout such as `Music/<Artist>/<Album>/<song>` gives the artist (first folder) and
+    the album (second folder) for every song inside, tagged or not, so albums stay grouped under
+    their artist and play in their own order. Plain `Music` / `Songs` / `Audio` / `Downloads` style
+    folders at the top are skipped, and the layout also works without a `Music` folder
+    (`<Artist>/<Album>/<song>`).
+  - Songs directly in an artist folder (`Music/<Artist>/<song>`, no album folder) are kept together
+    as that artist's songs and play after the artist's albums, in track order; an album tag on such
+    a file still names its album when it has one.
+  - A folder directly under a library folder with no artist folder above it is taken as the album
+    when the album tag names it; otherwise it is the artist folder.
+  - Inside an album the songs follow the disc number (a tag, or a `CD1` / `Disc 2` subfolder inside
+    the album folder, which is not mistaken for the album name) and the track number (`TRCK`/`TPOS` in
+    MP3 ID3 tags, `TRACKNUMBER`/`DISCNUMBER` in FLAC, `trkn`/`disk` in M4A, a tag or the number in the
+    name as `01 - Intro.mp3` / `CD1-03 Intro.mp3`), then the title. Songs with no numbering at all are
+    ordered by title with an `Artist - ` prefix ignored.
+  - Tags only fill in what the folders do not name (album / artist / album artist), so a file named
+    `Aerodynamic.m4a` plays as track 3 of `Discovery` by Daft Punk when it sits in
+    `Music/Daft Punk/Discovery/`. They are read once per file (only the start of the file — or the
+    end for `.m4a` files that store their tags there) and cached on the phone.
+  The player's subtitle shows where the song sits, e.g. `Discovery 3` or `The Wall 2-1` for album
+  tracks and `Daft Punk 2/3` / `Docs 2/5` for songs without an album, and the media notification's
+  second line shows the artist and that place. When a song finishes the next one starts by itself
+  and the last one stops instead of looping. The buttons under the progress bar go to the previous
+  song (back to the start of the current one first), play/pause, and the next song.
 - **Background play** – the song keeps playing when you leave the app, switch to another app or lock
   the screen. A media notification shows the song, artist, album art and the previous / play-pause /
   next buttons; the lock screen and Bluetooth/headset controls work too. Closing the player (X or
@@ -126,11 +137,17 @@ Node.js 18.20.4 runtime (nodejs-mobile v18.20.4, libnode.so per ABI)
   `src/mobile-engine.js` for the folder listing and search, the same functions in `www/app.js` for the
   playlist), not with `localeCompare(…, { numeric: true })`: the V8 inside nodejs-mobile has no ICU
   data, so those options are silently ignored on the phone and the order would differ from the
-  desktop. `songParts` reads a song into album order: the tags first (`album`, `albumArtist`, `disc`,
-  `track`, `title`, `artist`), then what the file name says (a leading track number, and the artist
-  and title of an `Artist - Title` name). `songCompare` sorts albums by album artist + album and
-  tracks inside an album by disc, track number and title; songs without an album go next by track
-  number, then by title; folders are always first and other file types keep their plain name order.
+  desktop. `songParts` reads a song into album order: the folders above it first (`folderParts` /
+  `musicFolders`: `Music/<Artist>/<Album>/<song>` gives `Discovery` by `Daft Punk`,
+  `Music/<Artist>/<song>` gives the artist only, library folders like `Music` are skipped, and a
+  folder directly under a library folder is an album folder only when the album tag names it), then
+  the tags (`album`, `albumArtist`, `disc`, `track`, `title`, `artist`), then what the file name says
+  (a leading track number, and the artist and title of an `Artist - Title` name). `songCompare` sorts
+  albums by album artist + album and tracks inside an album by disc, track number and title; songs
+  without an album go next, kept together by their artist folder (`looseArtist`) and ordered by track
+  number, then title; folders are always first and other file types keep their plain name order.
+  `www/app.js` carries the same `musicFolders` / `folderParts` / `songParts` / `songCompare` for the
+  playlist built in the WebView from the listing items (which include `path`).
 - Song tags are read from the file itself through `src/covers.js` parsers (`parseID3` for MP3,
   `parseFLAC` for FLAC, `parseMP4` / `parseMP4Tail` for M4A/MP4 — the `moov` atom is looked for at the
   start and, when it is not there, in the last bytes of the file): `TIT2`/`TPE1`/`TALB`/`TPE2`/`TRCK`/
@@ -140,7 +157,8 @@ Node.js 18.20.4 runtime (nodejs-mobile v18.20.4, libnode.so per ABI)
   4 files at a time, and cache the result in `<data>/tags/<sha1(path)>.json` keyed by size + mtime
   (cleared on sign-out); encrypted files are read through the vault like everything else. `_placeItems`
   then labels every song in the listing and of the search results (`item.place`: `Discovery 3`,
-  `The Wall 2-1`, `Docs 2/5`) for the player subtitle and the media notification.
+  `The Wall 2-1`, `Docs 2/5`; an album folder without track numbers gives `Discovery 3/4` by
+  position) for the player subtitle and the media notification.
 - Playback uses the WebView's own `<video>` / `<audio>` element pointed at `/api/stream?path=…&t=…`.
   That endpoint sends `Accept-Ranges: bytes` and answers `Range` requests with `206 Partial Content`
   (or `416`), mapping the requested byte range onto the Telegram parts of the file and reading only
@@ -231,7 +249,7 @@ keytool -genkeypair -v -keystore tele2drive-release.keystore -alias tele2drive \
 ## Tests
 
 ```powershell
-npm test                      # backend: 33 integration checks, no network, no Telegram account needed
+npm test                      # backend: 34 integration checks, no network, no Telegram account needed
 
 # UI (headless Chrome at phone size, against the same fake backend):
 npm run test:ui:server        # terminal 1: serves the real backend + Web UI on 127.0.0.1:47995
@@ -258,7 +276,9 @@ npm run test:ui               # terminal 2: drives it with Chrome DevTools, 23 c
   disc and track (`parseID3`/`parseFLAC`/`parseMP4`/`parseMP4Tail` read `TRCK`/`TPOS`,
   `TRACKNUMBER`/`DISCNUMBER`, `trkn`/`disk`, including an M4A whose `moov` sits at the end of the
   file); tags ride on the listing items, are cached in `<data>/tags`, and search results use the
-  same album order. The UI test plays a folder of WAV files plus two tagged album M4A files
+  same album order. A second folder step builds a `Music` library in untagged files
+  (`Music/Daft Punk/Discovery/*.mp3`, loose songs in `Music/Daft Punk/`, `Music/Radiohead/OK Computer/*.flac`)
+  and checks the order and `place` of each listing and of a search across artist folders. The UI test plays a folder of WAV files plus two tagged album M4A files
   uploaded last and checks the playlist opens in album order with the `Docs n/N` / album place in
   the subtitle.
   A static check also scans
@@ -347,13 +367,18 @@ docs/screenshots/                            README images
 - Album cover lookup needs an internet connection; without one only covers embedded in MP3/FLAC/M4A
   files are shown. Embedded art is read from MP3 (ID3v2.2-2.4), FLAC and M4A/MP4 (`covr`) files -
   not from OGG/Opus tags - and other formats fall back to the online lookup by file name.
-- Album order comes from the tags inside MP3, FLAC and M4A/MP4 files. WAV/AIFF/OGG/Opus files and
-  untagged files carry no tags this app reads, so they are ordered by the number in their name
-  (`01 - Intro.mp3`, `CD1-03 Intro.mp3`) or, without one, by title. A multi-disc album is only kept
-  together when its files share the same album tag (or album artist + album). Only the first
-  24 KiB of each song is read to find its tags (more for a file whose tags sit further in, up to
-  2 MiB, or at the very end for M4A), so a first listing of a large music folder is a little slower
-  than before; later listings come from the on-phone tag cache. The public
+- Album order comes first from the folders (`<Artist>/<Album>/<song>`, `<Artist>/<song>`) and then
+  from the tags inside MP3, FLAC and M4A/MP4 files. Two folder levels are read as artist / album
+  (library folders such as `Music`, `Songs`, `Audio`, `Tracks`, `Albums`, `Artists`, `Downloads`
+  and `Telegram` are skipped); a deeper layout like `Music/<Genre>/<Artist>/<Album>/` would take
+  the last two non-library folders, so keep artist and album as the two folders above the songs.
+  Inside an album the order comes from the disc and track numbers in the tags; WAV/AIFF/OGG/Opus
+  files and untagged files have none this app reads, so they are ordered by the number in their
+  name (`01 - Intro.mp3`, `CD1-03 Intro.mp3`) or, without one, by title - the order they already
+  have in the folder. Multi-disc albums use the disc number tags (`TPOS`, `DISCNUMBER`, `disk`).
+  Only the first 24 KiB of each song is read to find its tags (more for a file whose tags sit
+  further in, up to 2 MiB, or at the very end for M4A), so a first listing of a large music folder
+  is a little slower than before; later listings come from the on-phone tag cache. The public
   iTunes Search and Deezer endpoints are free and need no key but are rate-limited and can change or
   be blocked in some regions/networks; a miss is remembered for a week (per file), and covers are
   only looked up when the audio player is opened, one song at a time. Cover cache entries are small
@@ -361,6 +386,18 @@ docs/screenshots/                            README images
 
 ## Changes
 
+- **1.2.5** - the artist and album are now read from the **folders** the songs sit in: a library like
+  `Music/<Artist>/<Album>/<song>` groups the songs under their artist and album and plays each album
+  in disc / track order, without needing tags or an artist name in the file names. Songs stored
+  directly in an artist folder (`Music/<Artist>/<song>`, no album folder) stay together as that
+  artist's songs and play after the artist's albums in track order. Library folders (`Music`,
+  `Songs`, `Audio`, `Tracks`, `Albums`, `Artists`, `Downloads`, `Telegram`, ...) are skipped; the
+  layout works with or without a `Music` folder. Tags still fill in what the folders do not name
+  (an album tag on a loose song in an artist folder, the artist when an album sits right under the
+  library folder) and still order the tracks inside an album. Search results follow the same
+  folder-based order; the subtitle / notification show e.g. `Discovery 3` or `Daft Punk 2/3`.
+  `musicFolders` / `folderParts` in `src/mobile-engine.js` (mirrored in `www/app.js`) do the work.
+  Tests: 34 backend checks, 23 UI checks.
 - **1.2.4** - songs now play in **album order**, taken from the tags inside the files instead of
   their names. Albums are grouped by album artist + album, and inside an album the songs follow the
   disc number and track number (`TRCK`/`TPOS` in MP3, `TRACKNUMBER`/`DISCNUMBER` in FLAC,

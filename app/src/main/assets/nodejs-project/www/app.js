@@ -556,25 +556,75 @@ function songKey(name) {
   const title = parts.length >= 2 ? parts[parts.length - 1] : rest;
   return { no, artist, title };
 }
+// Folders above a song are read as artist / album too (same rule as the engine): library folders
+// like "Music" or "Songs" are skipped, .../<Artist>/<Album>/<song> gives both, .../<Artist>/<song>
+// gives the artist and the tags give the album when there is one.
+const NOT_MUSIC_FOLDER = /^(music|musica|m\u00fasica|songs|song|audio|tracks|albums|artists|mp3|mp3s|media|my music|downloads|telegram|tele2drive)$/i;
+const DISC_FOLDER = /^(?:cd|disc|disk)[\s._-]*(\d{1,2})$/i;
+function musicFolders(p) {
+  const parts = String(p == null ? '' : p).split('/').filter(Boolean).slice(0, -1);
+  const out = [];
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const name = parts[i];
+    if (DISC_FOLDER.test(name.trim())) continue;
+    if (!NOT_MUSIC_FOLDER.test(foldName(name).replace(/\s+/g, ' ').trim())) out.push(name);
+  }
+  return out;
+}
+function folderDisc(p) {
+  const parts = String(p == null ? '' : p).split('/').filter(Boolean).slice(0, -1);
+  const m = parts.length >= 2 && DISC_FOLDER.exec(parts[parts.length - 1].trim());
+  return m ? Number(m[1]) : 0;
+}
+function foldFolder(s) {
+  let t = String(s == null ? '' : s);
+  try { t = t.normalize('NFD').replace(/[\u0300-\u036f]/g, ''); } catch {}
+  return t.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+function folderMatch(tag, folder) {
+  const a = foldFolder(tag), b = foldFolder(folder);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const s = a.length <= b.length ? a : b, l = a.length <= b.length ? b : a;
+  return s.length >= 3 && (' ' + l + ' ').includes(' ' + s + ' ');
+}
+function folderParts(p, tags) {
+  const f = musicFolders(p);
+  const tagAlbum = String(tags && tags.album || '').trim();
+  const tagArtist = String(tags && (tags.albumArtist || tags.artist) || '').trim();
+  const disc = folderDisc(p);
+  if (f.length >= 2) return { album: f[0], artist: f[1], disc };
+  if (f.length === 1) {
+    if (!tagAlbum) return { album: '', artist: f[0], disc };
+    if (folderMatch(tagAlbum, f[0])) return { album: f[0], artist: tagArtist, disc };
+    return { album: tagAlbum, artist: f[0], disc };
+  }
+  return { album: tagAlbum, artist: tagArtist, disc };
+}
 function songParts(a) {
   const it = a && typeof a === 'object' ? a : {};
   const k = songKey(it.name);
-  const albumArtist = String(it.albumArtist || '').trim();
+  const f = folderParts(it.path, it);
+  const tagAA = String(it.albumArtist || '').trim();
+  const tagArtist = String(it.artist || '').trim();
   return {
-    album: String(it.album || '').trim(),
-    albumArtist: albumArtist || String(it.artist || '').trim() || k.artist,
-    artist: String(it.artist || '').trim() || k.artist,
+    album: f.album || String(it.album || '').trim(),
+    albumArtist: tagAA || f.artist || tagArtist || k.artist,
+    artist: f.artist || tagArtist || k.artist,
+    looseArtist: f.artist || tagAA || tagArtist || '',
     title: String(it.title || '').trim() || k.title,
     track: posInt(it.track) || k.no || 0,
-    disc: posInt(it.disc) || 0,
+    disc: posInt(it.disc) || f.disc || 0,
   };
 }
 function songCompare(a, b) {
   const x = songParts(a), y = songParts(b);
   const xa = !!x.album, ya = !!y.album;
   if (xa !== ya) return xa ? -1 : 1;
+  const ar = naturalCompare(xa ? x.albumArtist : x.looseArtist, ya ? y.albumArtist : y.looseArtist);
+  if (ar) return ar;
   if (xa) {
-    const d = naturalCompare(x.albumArtist, y.albumArtist) || naturalCompare(x.album, y.album);
+    const d = naturalCompare(x.album, y.album);
     if (d) return d;
   }
   const xd = x.disc || 1, yd = y.disc || 1;
@@ -606,7 +656,7 @@ function playbackBridge(state, extra) {
   // Second line of the notification: the song's artist and its place in the album / folder
   // ("Daft Punk · Discovery 3", "Tele2Drive · Docs 2/5"); the engine computed item.place in album order.
   const place = pl.item.place || (total > 1 ? `${pl.index + 1} of ${total}` : '');
-  const who = String(pl.item.artist || 'Tele2Drive').trim() || 'Tele2Drive';
+  const who = String(pl.item.artist || 'Tele2Drive').trim() || 'Tele2Drive'; // the file's own artist tag ("Docs 1/6" already names the folder)
   const msg = {
     active: state !== 'stopped',
     state,
